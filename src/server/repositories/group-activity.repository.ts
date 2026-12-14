@@ -1,0 +1,107 @@
+import { ClientSession, Filter, ObjectId } from "mongodb";
+import {
+  getCollections,
+  GroupActivityDoc,
+  NotificationDoc,
+} from "@/server/db/collections";
+import {
+  buildTimestampCursorOrFilter,
+  encodeTimestampIdCursor,
+  TimestampIdCursor,
+} from "@/server/db/timestamp-cursor";
+
+export const groupActivityRepository = {
+  async append(
+    data: Omit<GroupActivityDoc, "_id">,
+    session?: ClientSession,
+  ): Promise<GroupActivityDoc> {
+    const { groupActivities } = await getCollections();
+    const doc: GroupActivityDoc = {
+      _id: new ObjectId(),
+      ...data,
+    };
+    await groupActivities.insertOne(doc, { session });
+    return doc;
+  },
+
+  async listRecentForGroup(
+    groupId: ObjectId,
+    limit = 25,
+    session?: ClientSession,
+  ): Promise<GroupActivityDoc[]> {
+    const { groupActivities } = await getCollections();
+    return groupActivities
+      .find({ groupId }, { session })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit)
+      .toArray();
+  },
+
+  async listPaginatedForGroup(
+    options: {
+      groupId: ObjectId;
+      actions?: readonly string[];
+      actorMemberId?: ObjectId;
+      cursor?: TimestampIdCursor;
+      limit: number;
+    },
+    session?: ClientSession,
+  ): Promise<{ docs: GroupActivityDoc[]; nextCursor: string | null }> {
+    const { groupActivities } = await getCollections();
+    const andConditions: Filter<GroupActivityDoc>[] = [
+      { groupId: options.groupId },
+    ];
+    if (options.actions && options.actions.length > 0) {
+      andConditions.push({ action: { $in: [...options.actions] } });
+    }
+    if (options.actorMemberId) {
+      andConditions.push({ actorMemberId: options.actorMemberId });
+    }
+    if (options.cursor) {
+      andConditions.push(buildTimestampCursorOrFilter(options.cursor));
+    }
+
+    const rows = await groupActivities
+      .find({ $and: andConditions }, { session })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(options.limit + 1)
+      .toArray();
+
+    const hasMore = rows.length > options.limit;
+    const docs = hasMore ? rows.slice(0, options.limit) : rows;
+    const last = docs[docs.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? encodeTimestampIdCursor(last.createdAt, last._id)
+        : null;
+
+    return { docs, nextCursor };
+  },
+
+  async enqueueNotification(
+    data: Omit<NotificationDoc, "_id">,
+    session?: ClientSession,
+  ): Promise<NotificationDoc> {
+    const { notifications } = await getCollections();
+    const doc: NotificationDoc = {
+      _id: new ObjectId(),
+      ...data,
+    };
+    await notifications.insertOne(doc, { session });
+    return doc;
+  },
+
+  async enqueueManyNotifications(
+    docs: Array<Omit<NotificationDoc, "_id">>,
+    session?: ClientSession,
+  ): Promise<NotificationDoc[]> {
+    if (docs.length === 0) return [];
+    const { notifications } = await getCollections();
+    const withIds: NotificationDoc[] = docs.map((d) => ({
+      _id: new ObjectId(),
+      ...d,
+    }));
+    await notifications.insertMany(withIds, { session });
+    return withIds;
+  },
+};

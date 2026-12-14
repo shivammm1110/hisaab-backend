@@ -1,0 +1,402 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ObjectId } from "mongodb";
+import type {
+  GroupDetailDto,
+  GroupDto,
+  GroupListItemDto,
+  GroupMemberDto,
+} from "@/validation/group";
+import { apiReq, registerAndSignInUser } from "../helpers/auth-test-helper";
+import {
+  startTestMongoHarness,
+  TestMongoHarness,
+} from "../helpers/mongo-test-env";
+
+describe("Module M3: Groups & Trips", () => {
+  let harness: TestMongoHarness;
+
+  beforeAll(async () => {
+    harness = await startTestMongoHarness();
+  });
+
+  afterAll(async () => {
+    await harness.cleanup();
+  });
+
+  beforeEach(async () => {
+    await harness.resetCollections();
+  });
+
+  it("creates groups with placeholder members, lists/updates/archives, and returns 404 to non-members on all endpoints", async () => {
+    const owner = await registerAndSignInUser({
+      name: "Aarav Mehta",
+      email: "aarav.m3@example.com",
+    });
+    const outsider = await registerAndSignInUser({
+      name: "Sneha Rao",
+      email: "sneha.m3@example.com",
+    });
+
+    // 1. Create group with initial placeholders
+    const createRes = await apiReq("/api/v1/groups", "POST", {
+        cookie: owner.cookie,
+        body: {
+          name: "Goa Beach Trip",
+          type: "trip",
+          description: "Year-end beach villa",
+          startsOn: "2026-12-20",
+          endsOn: "2026-12-25",
+          placeholderMemberNames: ["Vikram", "Ananya"],
+        },
+      });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { data: GroupDetailDto }).data;
+    expect(created.group.name).toBe("Goa Beach Trip");
+    expect(created.group.emoji).toBe("✈️");
+    expect(created.group.status).toBe("active");
+    expect(created.callerMember.role).toBe("owner");
+    expect(created.members).toHaveLength(3);
+    expect(created.members.filter((m) => m.isPlaceholder)).toHaveLength(2);
+    expect(created.recentActivities[0]?.action).toBe("group_created");
+
+    const groupId = created.group.id;
+    const placeholderId = created.members.find((m) => m.isPlaceholder)!.id;
+
+    // 2. Outsider receives 404 NOT_FOUND on EVERY group route (never leaks existence)
+    const outDetail = await apiReq(`/api/v1/groups/${groupId}`, "GET", { cookie: outsider.cookie });
+    expect(outDetail.status).toBe(404);
+
+    const outPatch = await apiReq(`/api/v1/groups/${groupId}`, "PATCH", {
+        cookie: outsider.cookie,
+        body: { name: "Hacked" },
+      });
+    expect(outPatch.status).toBe(404);
+
+    const outArchive = await apiReq(`/api/v1/groups/${groupId}/archive`, "POST", {
+        cookie: outsider.cookie,
+        body: { archived: true },
+      });
+    expect(outArchive.status).toBe(404);
+
+    const outMembers = await apiReq(`/api/v1/groups/${groupId}/members`, "GET", {
+        cookie: outsider.cookie,
+      });
+    expect(outMembers.status).toBe(404);
+
+    const outAddMember = await apiReq(`/api/v1/groups/${groupId}/members`, "POST", {
+        cookie: outsider.cookie,
+        body: { name: "Intruder" },
+      });
+    expect(outAddMember.status).toBe(404);
+
+    const outLeave = await apiReq(`/api/v1/groups/${groupId}/leave`, "POST", {
+        cookie: outsider.cookie,
+      });
+    expect(outLeave.status).toBe(404);
+
+    const outDelete = await apiReq(`/api/v1/groups/${groupId}`, "DELETE", {
+        cookie: outsider.cookie,
+      });
+    expect(outDelete.status).toBe(404);
+
+    // 3. Outsider list is empty; owner list has 1 item
+    const outListRes = await apiReq("/api/v1/groups", "GET", { cookie: outsider.cookie });
+    expect(((await outListRes.json()) as { data: GroupListItemDto[] }).data).toHaveLength(0);
+
+    const ownerListRes = await apiReq("/api/v1/groups?status=active&q=Goa", "GET", {
+        cookie: owner.cookie,
+      });
+    const ownerList = ((await ownerListRes.json()) as { data: GroupListItemDto[] }).data;
+    expect(ownerList).toHaveLength(1);
+    expect(ownerList[0]!.members).toHaveLength(3);
+
+    // 4. Placeholder cannot be promoted to admin
+    const promotePlaceholderRes = await apiReq(`/api/v1/groups/${groupId}/members/${placeholderId}`, "PATCH", {
+        cookie: owner.cookie,
+        body: { role: "admin" },
+      });
+    expect(promotePlaceholderRes.status).toBe(400);
+
+    // 5. Update group metadata + validate merged date bounds
+    const badDateUpdate = await apiReq(`/api/v1/groups/${groupId}`, "PATCH", {
+        cookie: owner.cookie,
+        body: { endsOn: "2026-12-10" },
+      });
+    expect(badDateUpdate.status).toBe(422);
+
+    const goodUpdate = await apiReq(`/api/v1/groups/${groupId}`, "PATCH", {
+        cookie: owner.cookie,
+        body: { name: "Goa Villa Squad", emoji: "🏝️" },
+      });
+    expect(goodUpdate.status).toBe(200);
+    expect(((await goodUpdate.json()) as { data: GroupDto }).data.name).toBe(
+      "Goa Villa Squad",
+    );
+
+    // 6. Archive blocks adding placeholder members (409 GROUP_ARCHIVED); unarchive restores
+    const archiveRes = await apiReq(`/api/v1/groups/${groupId}/archive`, "POST", {
+        cookie: owner.cookie,
+        body: { archived: true },
+      });
+    expect(archiveRes.status).toBe(200);
+    expect(((await archiveRes.json()) as { data: GroupDto }).data.status).toBe(
+      "archived",
+    );
+
+    const addWhenArchived = await apiReq(`/api/v1/groups/${groupId}/members`, "POST", {
+        cookie: owner.cookie,
+        body: { name: "Latecomer" },
+      });
+    expect(addWhenArchived.status).toBe(409);
+
+    const unarchiveRes = await apiReq(`/api/v1/groups/${groupId}/archive`, "POST", {
+        cookie: owner.cookie,
+        body: { archived: false },
+      });
+    expect(unarchiveRes.status).toBe(200);
+
+    const addWhenActive = await apiReq(`/api/v1/groups/${groupId}/members`, "POST", {
+        cookie: owner.cookie,
+        body: { name: "Karan" },
+      });
+    expect(addWhenActive.status).toBe(201);
+    const addedKaran = ((await addWhenActive.json()) as { data: GroupMemberDto }).data;
+    expect(addedKaran.isPlaceholder).toBe(true);
+    expect(addedKaran.displayName).toBe("Karan");
+  });
+
+  it("enforces role hierarchy, MEMBER_HAS_BALANCE protection, atomic ownership transfer, leave, and soft delete", async () => {
+    const owner = await registerAndSignInUser({
+      name: "Priya",
+      email: "priya.m3@example.com",
+    });
+    const alice = await registerAndSignInUser({
+      name: "Alice",
+      email: "alice.m3@example.com",
+    });
+    const bob = await registerAndSignInUser({
+      name: "Bob",
+      email: "bob.m3@example.com",
+    });
+
+    const createRes = await apiReq("/api/v1/groups", "POST", {
+        cookie: owner.cookie,
+        body: {
+          name: "Flat 402 Expenses",
+          type: "home",
+          placeholderMemberNames: ["Guest"],
+        },
+      });
+    const detail = ((await createRes.json()) as { data: GroupDetailDto }).data;
+    const groupId = detail.group.id;
+    const groupObjId = new ObjectId(groupId);
+    const ownerMemberId = detail.callerMember.id;
+    const guestId = detail.members.find((m) => m.isPlaceholder)!.id;
+
+    // Attach Alice & Bob as registered active members (pre-M6 invite setup)
+    const aliceMemberId = new ObjectId();
+    const bobMemberId = new ObjectId();
+    await harness.db.collection("groupMembers").insertMany([
+      {
+        _id: aliceMemberId,
+        groupId: groupObjId,
+        userId: new ObjectId(alice.userId),
+        placeholderName: null,
+        displayNameSnapshot: "Alice",
+        role: "member",
+        status: "active",
+        joinedAt: new Date(Date.now() + 10),
+        leftAt: null,
+      },
+      {
+        _id: bobMemberId,
+        groupId: groupObjId,
+        userId: new ObjectId(bob.userId),
+        placeholderName: null,
+        displayNameSnapshot: "Bob",
+        role: "member",
+        status: "active",
+        joinedAt: new Date(Date.now() + 20),
+        leftAt: null,
+      },
+    ]);
+
+    // 1. Regular member cannot update group, archive, delete, add member, or change role
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}`, "PATCH", {
+            cookie: alice.cookie,
+            body: { name: "No Permission" },
+          })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}/members`, "POST", {
+            cookie: alice.cookie,
+            body: { name: "Unauthorized" },
+          })
+      ).status,
+    ).toBe(403);
+
+    // 2. Owner promotes Alice -> admin (and notification queued for Alice, not owner)
+    const promoteAlice = await apiReq(
+        `/api/v1/groups/${groupId}/members/${aliceMemberId.toHexString()}`,
+        "PATCH",
+        {
+          cookie: owner.cookie,
+          body: { role: "admin" },
+        },);
+    expect(promoteAlice.status).toBe(200);
+    expect(((await promoteAlice.json()) as { data: GroupMemberDto }).data.role).toBe(
+      "admin",
+    );
+
+    const aliceNotifs = await harness.db
+      .collection("notifications")
+      .find({ userId: new ObjectId(alice.userId) })
+      .toArray();
+    expect(aliceNotifs.some((n) => n.type === "member_role_changed")).toBe(true);
+
+    // Role cannot be changed directly to "owner" via PATCH
+    const badRoleOwner = await apiReq(
+        `/api/v1/groups/${groupId}/members/${bobMemberId.toHexString()}`,
+        "PATCH",
+        {
+          cookie: owner.cookie,
+          body: { role: "owner" },
+        },);
+    expect(badRoleOwner.status).toBe(400);
+
+    // 3. Admin (Alice) cannot delete group or transfer ownership or remove owner (403)
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}`, "DELETE", {
+            cookie: alice.cookie,
+          })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}/members/${ownerMemberId}`, "DELETE", {
+            cookie: alice.cookie,
+          })
+      ).status,
+    ).toBe(403);
+
+    // 4. Insert live expense creating non-zero net balance (+50000 for owner, -50000 for Bob)
+    await harness.db.collection("expenses").insertOne({
+      _id: new ObjectId(),
+      groupId: groupObjId,
+      title: "Internet bill",
+      totalPaise: 50000,
+      splitType: "exact",
+      categoryId: new ObjectId(),
+      expenseDate: "2026-12-11",
+      note: "",
+      createdById: new ObjectId(owner.userId),
+      version: 1,
+      idempotencyKey: "exp-m3-test-1",
+      payers: [{ memberId: new ObjectId(ownerMemberId), paidPaise: 50000 }],
+      splits: [{ memberId: bobMemberId, owedPaise: 50000 }],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      deletedAt: null,
+    });
+
+    // Bob cannot be removed OR leave while net balance is -50000 (409 MEMBER_HAS_BALANCE)
+    const removeBobBlocked = await apiReq(
+        `/api/v1/groups/${groupId}/members/${bobMemberId.toHexString()}`,
+        "DELETE",
+        { cookie: alice.cookie },);
+    expect(removeBobBlocked.status).toBe(409);
+    const blockedBody = (await removeBobBlocked.json()) as {
+      error: { code: string };
+    };
+    expect(blockedBody.error.code).toBe("MEMBER_HAS_BALANCE");
+
+    const leaveBobBlocked = await apiReq(`/api/v1/groups/${groupId}/leave`, "POST", {
+        cookie: bob.cookie,
+      });
+    expect(leaveBobBlocked.status).toBe(409);
+
+    // Add offsetting settlement -> Bob's balance returns to 0 -> Bob can leave cleanly!
+    await harness.db.collection("settlements").insertOne({
+      _id: new ObjectId(),
+      groupId: groupObjId,
+      fromMemberId: bobMemberId,
+      toMemberId: new ObjectId(ownerMemberId),
+      amountPaise: 50000,
+      note: "Cleared",
+      settledOn: "2026-12-11",
+      createdById: new ObjectId(bob.userId),
+      idempotencyKey: "stl-m3-test-1",
+      createdAt: new Date(),
+      deletedAt: null,
+    });
+
+    const leaveBobOk = await apiReq(`/api/v1/groups/${groupId}/leave`, "POST", {
+        cookie: bob.cookie,
+      });
+    expect(leaveBobOk.status).toBe(200);
+
+    // Bob is now non-member -> gets 404 on group detail
+    const bobAfterLeave = await apiReq(`/api/v1/groups/${groupId}`, "GET", { cookie: bob.cookie });
+    expect(bobAfterLeave.status).toBe(404);
+
+    // 5. Owner cannot leave directly (403); cannot transfer ownership to placeholder (400)
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}/leave`, "POST", {
+            cookie: owner.cookie,
+          })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}/transfer-ownership`, "POST", {
+            cookie: owner.cookie,
+            body: { toMemberId: guestId },
+          })
+      ).status,
+    ).toBe(400);
+
+    // 6. Transfer ownership to Alice atomically (maintains gm_single_active_owner)
+    const transferRes = await apiReq(`/api/v1/groups/${groupId}/transfer-ownership`, "POST", {
+        cookie: owner.cookie,
+        body: { toMemberId: aliceMemberId.toHexString() },
+      });
+    expect(transferRes.status).toBe(200);
+    const transferData = (await transferRes.json()) as {
+      data: { ownerMember: GroupMemberDto };
+    };
+    expect(transferData.data.ownerMember.id).toBe(aliceMemberId.toHexString());
+    expect(transferData.data.ownerMember.role).toBe("owner");
+
+    // Previous owner (now admin) can leave cleanly since net balance is 0
+    const prevOwnerLeave = await apiReq(`/api/v1/groups/${groupId}/leave`, "POST", {
+        cookie: owner.cookie,
+      });
+    expect(prevOwnerLeave.status).toBe(200);
+
+    // 7. New owner (Alice) removes zero-balance Guest placeholder, then deletes group
+    const removeGuest = await apiReq(`/api/v1/groups/${groupId}/members/${guestId}`, "DELETE", {
+        cookie: alice.cookie,
+      });
+    expect(removeGuest.status).toBe(200);
+
+    const delRes = await apiReq(`/api/v1/groups/${groupId}`, "DELETE", {
+        cookie: alice.cookie,
+      });
+    expect(delRes.status).toBe(200);
+
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}`, "GET", { cookie: alice.cookie })
+      ).status,
+    ).toBe(404);
+  });
+});
