@@ -34,6 +34,7 @@ const envSchema = z.object({
   RESEND_API_KEY: z.string().optional(),
   SMTP_FROM: z.string().default("Hisaab <no-reply@hisaab.local>"),
   DEV_SKIP_EMAIL_VERIFICATION: z.enum(["true", "false"]).optional(),
+  ALLOW_TEST_OTP: z.enum(["true", "false"]).optional(),
 });
 
 export type AppEnv = {
@@ -48,6 +49,7 @@ export type AppEnv = {
   resendApiKey?: string;
   smtpFrom: string;
   devSkipEmailVerification: boolean;
+  allowTestOtp: boolean;
 };
 
 let cachedEnv: AppEnv | null = null;
@@ -84,6 +86,9 @@ export function getEnv(): AppEnv {
     parsed.NODE_ENV === "development" &&
     parsed.DEV_SKIP_EMAIL_VERIFICATION === "true";
 
+  const allowTestOtp =
+    parsed.NODE_ENV === "test" || parsed.ALLOW_TEST_OTP === "true";
+
   cachedEnv = {
     nodeEnv: parsed.NODE_ENV,
     host: parsed.HOST,
@@ -96,6 +101,7 @@ export function getEnv(): AppEnv {
     resendApiKey: parsed.RESEND_API_KEY || undefined,
     smtpFrom: parsed.SMTP_FROM,
     devSkipEmailVerification,
+    allowTestOtp,
   };
 
   return cachedEnv;

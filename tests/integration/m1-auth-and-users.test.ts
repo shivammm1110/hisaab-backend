@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ObjectId } from "mongodb";
+import { resetEnvCache } from "@/lib/env";
 import { getCollections } from "@/server/db/collections";
 import { getOutboxEmails } from "@/server/email/mailer";
 import { apiReq } from "../helpers/auth-test-helper";
@@ -320,5 +321,72 @@ describe("M1 Authentication & Users API (Real MongoDB Replica Set)", () => {
     // Deleted session no longer authenticates
     const afterMe = await callApi("/api/v1/me", "GET", undefined, cookie);
     expect(afterMe.status).toBe(401);
+  });
+
+  it("accepts 000000 OTP alongside real OTPs when in test mode and rejects 000000 when test OTP is disabled", async () => {
+    const signUpRes = await callApi("/api/auth/sign-up/email", "POST", {
+      name: "Test Otp User",
+      email: "testotp@example.com",
+      password: "TestOtpStrongPassword#2026",
+    });
+    expect(signUpRes.status).toBe(200);
+
+    // Other invalid codes are still rejected
+    const badOtpRes = await callApi("/api/auth/email-otp/verify-email", "POST", {
+      email: "testotp@example.com",
+      otp: "111111",
+    });
+    expect(badOtpRes.status).toBe(400);
+
+    // When test OTP is disabled in production without ALLOW_TEST_OTP=true, 000000 is rejected
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAllowTestOtp = process.env.ALLOW_TEST_OTP;
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      delete process.env.ALLOW_TEST_OTP;
+      resetEnvCache();
+
+      const prodBlocked = await callApi("/api/auth/email-otp/verify-email", "POST", {
+        email: "testotp@example.com",
+        otp: "000000",
+      });
+      expect(prodBlocked.status).toBe(400);
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+      if (prevAllowTestOtp === undefined) delete process.env.ALLOW_TEST_OTP;
+      else process.env.ALLOW_TEST_OTP = prevAllowTestOtp;
+      resetEnvCache();
+    }
+
+    // Back in NODE_ENV=test, 000000 verifies email cleanly
+    const verifyRes = await callApi("/api/auth/email-otp/verify-email", "POST", {
+      email: "testotp@example.com",
+      otp: "000000",
+    });
+    expect(verifyRes.status).toBe(200);
+    const cookie = extractCookieHeader(verifyRes);
+    const meRes = await callApi("/api/v1/me", "GET", undefined, cookie);
+    expect(meRes.status).toBe(200);
+
+    // Password reset also accepts 000000 in test mode
+    const reqResetRes = await callApi(
+      "/api/auth/email-otp/request-password-reset",
+      "POST",
+      { email: "testotp@example.com" },
+    );
+    expect(reqResetRes.status).toBe(200);
+
+    const resetRes = await callApi("/api/auth/email-otp/reset-password", "POST", {
+      email: "testotp@example.com",
+      otp: "000000",
+      password: "TestOtpResetStrong#2026",
+    });
+    expect(resetRes.status).toBe(200);
+
+    const loginRes = await callApi("/api/auth/sign-in/email", "POST", {
+      email: "testotp@example.com",
+      password: "TestOtpResetStrong#2026",
+    });
+    expect(loginRes.status).toBe(200);
   });
 });

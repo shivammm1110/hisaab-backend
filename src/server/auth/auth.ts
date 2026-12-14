@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { betterAuth, APIError } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { createAuthMiddleware } from "better-auth/api";
@@ -8,6 +9,75 @@ import { getEnv } from "@/lib/env";
 import { getDb, getMongoClient } from "@/server/db/client";
 import { sendTransactionalEmail } from "@/server/email/mailer";
 import { isStrongPassword } from "@/validation/auth";
+
+const TEST_OTP_CODE = "000000";
+const OTP_ALLOWED_ATTEMPTS = 5;
+
+function resolveOtpTypeForPath(
+  reqPath: string,
+  body: Record<string, unknown>,
+): string | null {
+  switch (reqPath) {
+    case "/email-otp/verify-email":
+      return "email-verification";
+    case "/email-otp/reset-password":
+    case "/forget-password/email-otp":
+      return "forget-password";
+    case "/sign-in/email-otp":
+      return "sign-in";
+    case "/email-otp/check-verification-otp": {
+      const t = typeof body.type === "string" ? body.type : "";
+      return t === "email-verification" ||
+        t === "forget-password" ||
+        t === "sign-in"
+        ? t
+        : null;
+    }
+    default:
+      return null;
+  }
+}
+
+async function applyTestOtpOverrideIfAllowed(
+  db: Db,
+  reqPath: string,
+  body: Record<string, unknown> | undefined,
+): Promise<void> {
+  if (!getEnv().allowTestOtp) return;
+  if (!body || body.otp !== TEST_OTP_CODE || typeof body.email !== "string") {
+    return;
+  }
+
+  const otpType = resolveOtpTypeForPath(reqPath, body);
+  if (!otpType) return;
+
+  const cleanEmail = body.email.trim().toLowerCase();
+  if (!cleanEmail) return;
+
+  const identifier = `${otpType}-otp-${cleanEmail}`;
+  const existing = await db
+    .collection<{ value: string; expiresAt: Date }>("verifications")
+    .findOne({ identifier, expiresAt: { $gt: new Date() } });
+  if (!existing || typeof existing.value !== "string") return;
+
+  const lastColon = existing.value.lastIndexOf(":");
+  const attemptsRaw = lastColon >= 0 ? existing.value.slice(lastColon + 1) : "0";
+  const usedAttempts = Number.parseInt(attemptsRaw || "0", 10);
+  if (Number.isNaN(usedAttempts) || usedAttempts >= OTP_ALLOWED_ATTEMPTS) {
+    return;
+  }
+
+  const testHash = crypto
+    .createHash("sha256")
+    .update(TEST_OTP_CODE)
+    .digest("base64url");
+  await db
+    .collection("verifications")
+    .updateOne(
+      { _id: existing._id },
+      { $set: { value: `${testHash}:${usedAttempts}` } },
+    );
+}
 
 async function createAuthInstance() {
   const env = getEnv();
@@ -217,13 +287,16 @@ async function createAuthInstance() {
             });
           }
         }
+
+        // In test mode (NODE_ENV=test or ALLOW_TEST_OTP=true), accept "000000" alongside real OTPs
+        await applyTestOtpOverrideIfAllowed(db, ctx.path, body);
       }),
     },
     plugins: [
       emailOTP({
         otpLength: 6,
         expiresIn: 600, // 10-minute expiry (Section B M1)
-        allowedAttempts: 5, // 5 attempts (Section B M1)
+        allowedAttempts: OTP_ALLOWED_ATTEMPTS, // 5 attempts (Section B M1)
         storeOTP: "hashed",
         sendVerificationOnSignUp: !env.devSkipEmailVerification,
         overrideDefaultEmailVerification: true,
