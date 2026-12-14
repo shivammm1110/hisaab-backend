@@ -157,6 +157,11 @@ export function withApi<TParams extends Record<string, string> = Record<string, 
       } else {
         appErr = new AppError(500, "INTERNAL", "An unexpected error occurred.");
         if (process.env.NODE_ENV !== "test") {
+          const rawMessage = err instanceof Error ? err.message : undefined;
+          const safeMessage = rawMessage?.replace(
+            /(mongodb(?:\+srv)?:\/\/)([^@\s/]+)@/gi,
+            "$1***@",
+          );
           console.error(
             JSON.stringify({
               level: "error",
@@ -164,6 +169,7 @@ export function withApi<TParams extends Record<string, string> = Record<string, 
               method: req.method,
               path: urlPath,
               errorName: err instanceof Error ? err.name : "UnknownError",
+              ...(safeMessage ? { errorMessage: safeMessage } : {}),
             }),
           );
         }

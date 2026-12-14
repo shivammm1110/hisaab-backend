@@ -30,10 +30,19 @@ export async function getMongoClient(): Promise<MongoClient> {
       minPoolSize: 1,
       serverSelectionTimeoutMS: 10000,
     });
-    globalForMongo.__hisaabConnectPromise = client.connect().then((connected) => {
-      globalForMongo.__hisaabMongoClient = connected;
-      return connected;
-    });
+    globalForMongo.__hisaabConnectPromise = client
+      .connect()
+      .then((connected) => {
+        globalForMongo.__hisaabMongoClient = connected;
+        return connected;
+      })
+      .catch(async (err: unknown) => {
+        globalForMongo.__hisaabConnectPromise = undefined;
+        globalForMongo.__hisaabMongoClient = undefined;
+        globalForMongo.__hisaabMongoDb = undefined;
+        await client.close().catch(() => undefined);
+        throw err;
+      });
   }
   return globalForMongo.__hisaabConnectPromise;
 }
