@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildCorsHeaders, isAllowedOrigin } from "@/lib/cors";
+import { getClientIp } from "@/server/api/rate-limit";
 import { formatInr, parsePaiseFromString } from "@/domain/money";
 import { isValidCalendarDate } from "@/lib/dates";
 import {
@@ -63,5 +64,22 @@ describe("Auth & Profile validation", () => {
     expect(headers["Access-Control-Allow-Origin"]).toBe("http://localhost:54321");
     expect(headers["Access-Control-Allow-Credentials"]).toBe("true");
     expect(headers["Access-Control-Allow-Headers"]).toContain("Idempotency-Key");
+  });
+
+  it("extracts proxy client IP from cf-connecting-ip, true-client-ip, and x-forwarded-for", () => {
+    const cfReq = new Request("http://localhost:3000/api/auth/sign-in/email", {
+      headers: {
+        "cf-connecting-ip": "203.0.113.10",
+        "x-forwarded-for": "10.0.0.1, 172.16.0.1",
+      },
+    });
+    expect(getClientIp(cfReq)).toBe("203.0.113.10");
+
+    const xffReq = new Request("http://localhost:3000/api/auth/sign-in/email", {
+      headers: {
+        "x-forwarded-for": "198.51.100.7, 10.0.0.2",
+      },
+    });
+    expect(getClientIp(xffReq)).toBe("198.51.100.7");
   });
 });

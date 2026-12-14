@@ -31,7 +31,7 @@ export async function authExpressHandler(
     const pathname = new URL(metaReq.url).pathname;
     if (RATE_LIMITED_AUTH_PATHS.has(pathname)) {
       const ip = getClientIp(metaReq);
-      enforceRateLimit(`auth:${ip}:${pathname}`, 15, 60_000);
+      enforceRateLimit(`auth:${ip}:${pathname}`, 30, 60_000);
     }
 
     const auth = await getAuth();

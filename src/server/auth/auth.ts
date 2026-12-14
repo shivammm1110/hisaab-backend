@@ -95,8 +95,21 @@ async function createAuthInstance() {
         enabled: false,
       },
     },
+    // Auth endpoints enforce per-IP sliding-window limits in `auth.routes.ts`;
+    // disable Better Auth's built-in limiter (3 req/10s & shared proxy bucket in production).
+    rateLimit: {
+      enabled: false,
+    },
     advanced: {
       useSecureCookies: env.nodeEnv === "production",
+      ipAddress: {
+        ipAddressHeaders: [
+          "cf-connecting-ip",
+          "true-client-ip",
+          "x-forwarded-for",
+          "x-real-ip",
+        ],
+      },
       defaultCookieAttributes: {
         httpOnly: true,
         sameSite: "lax",
