@@ -4,6 +4,7 @@ import { enforceRateLimit } from "@/server/api/rate-limit";
 import {
   ok,
   parseJsonBody,
+  parseOptionalJsonBody,
   parseSearchParams,
   requireIdempotencyKey,
   withApi,
@@ -19,6 +20,7 @@ import {
   createSettlementSchema,
   listGroupExpensesQuerySchema,
   listSettlementsQuerySchema,
+  rejectSettlementSchema,
   updateGroupExpenseSchema,
 } from "@/validation/expense-settlement";
 import {
@@ -354,6 +356,38 @@ groupsRouter.post(
         idempotencyKey,
       );
       return ok(settlement, {}, replayed ? 200 : 201);
+    }),
+  ),
+);
+
+groupsRouter.post(
+  "/:groupId/settlements/:settlementId/confirm",
+  adaptRoute<{ groupId: string; settlementId: string }>(
+    withApi<{ groupId: string; settlementId: string }>(async (req, ctx) => {
+      const actor = await requireUser(req);
+      const confirmed = await settlementService.confirmSettlement(
+        actor,
+        ctx.params.groupId,
+        ctx.params.settlementId,
+      );
+      return ok(confirmed);
+    }),
+  ),
+);
+
+groupsRouter.post(
+  "/:groupId/settlements/:settlementId/reject",
+  adaptRoute<{ groupId: string; settlementId: string }>(
+    withApi<{ groupId: string; settlementId: string }>(async (req, ctx) => {
+      const actor = await requireUser(req);
+      const body = await parseOptionalJsonBody(req, rejectSettlementSchema);
+      const rejected = await settlementService.rejectSettlement(
+        actor,
+        ctx.params.groupId,
+        ctx.params.settlementId,
+        body.note,
+      );
+      return ok(rejected);
     }),
   ),
 );

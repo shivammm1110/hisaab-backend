@@ -8,6 +8,7 @@ import {
 } from "@/domain/csv";
 import { formatDecimalInr } from "@/domain/money";
 import {
+  computeDashboardGroupContribution,
   computeGroupReportMetrics,
   computePersonalReportMetrics,
 } from "@/domain/report";
@@ -284,5 +285,92 @@ describe("Module M8: Report metrics, CSV escaping & validation", () => {
         endDate: "2026-12-31",
       }).success,
     ).toBe(true);
+  });
+
+  it("computes dashboard group income and expenses: excludes pending/rejected settlements and outgoing repayments", () => {
+    const foodId = new ObjectId();
+    const groupId = new ObjectId();
+    const memberBId = new ObjectId();
+    const memberAId = new ObjectId();
+
+    // Person B paid ₹2,000 for group expense split with A (A owes B ₹1,000)
+    const exp: ExpenseDoc = {
+      _id: new ObjectId(),
+      groupId,
+      title: "Group Hotel",
+      totalPaise: 200000,
+      splitType: "equal",
+      categoryId: foodId,
+      expenseDate: "2026-12-10",
+      note: "",
+      createdById: memberBId,
+      version: 1,
+      idempotencyKey: "dash-exp-1",
+      payers: [{ memberId: memberBId, paidPaise: 200000 }],
+      splits: [
+        { memberId: memberBId, owedPaise: 100000 },
+        { memberId: memberAId, owedPaise: 100000 },
+      ],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      deletedAt: null,
+    };
+
+    const pendingStl: SettlementDoc = {
+      _id: new ObjectId(),
+      groupId,
+      fromMemberId: memberAId,
+      toMemberId: memberBId,
+      amountPaise: 100000,
+      note: "pending",
+      settledOn: "2026-12-11",
+      status: "pending",
+      createdById: memberBId,
+      idempotencyKey: "dash-s-p",
+      createdAt: new Date(),
+      deletedAt: null,
+    };
+    const rejectedStl: SettlementDoc = {
+      ...pendingStl,
+      _id: new ObjectId(),
+      status: "rejected",
+      idempotencyKey: "dash-s-r",
+    };
+    const completedStl: SettlementDoc = {
+      ...pendingStl,
+      _id: new ObjectId(),
+      status: "completed",
+      idempotencyKey: "dash-s-c",
+    };
+
+    // Pending/rejected only -> Person B has expense ₹2,000, income ₹0
+    const bPending = computeDashboardGroupContribution({
+      month: "2026-12",
+      userMemberIds: new Set([memberBId.toHexString()]),
+      groupExpenses: [exp],
+      settlements: [pendingStl, rejectedStl],
+    });
+    expect(bPending.monthGroupIncomePaise).toBe(0);
+    expect(bPending.monthGroupExpensePaise).toBe(200000);
+
+    // Completed settlement confirmed -> Person B gets +₹1,000 income; expense stays ₹2,000
+    const bConfirmed = computeDashboardGroupContribution({
+      month: "2026-12",
+      userMemberIds: new Set([memberBId.toHexString()]),
+      groupExpenses: [exp],
+      settlements: [rejectedStl, completedStl],
+    });
+    expect(bConfirmed.monthGroupIncomePaise).toBe(100000);
+    expect(bConfirmed.monthGroupExpensePaise).toBe(200000);
+
+    // Person A paid ₹0 directly and settled ₹1,000 -> income ₹0, expense ₹0 (no new expense added)
+    const aConfirmed = computeDashboardGroupContribution({
+      month: "2026-12",
+      userMemberIds: new Set([memberAId.toHexString()]),
+      groupExpenses: [exp],
+      settlements: [rejectedStl, completedStl],
+    });
+    expect(aConfirmed.monthGroupIncomePaise).toBe(0);
+    expect(aConfirmed.monthGroupExpensePaise).toBe(0);
   });
 });

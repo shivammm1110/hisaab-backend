@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { GroupExpenseDto } from "@/validation/expense-settlement";
+import type {
+  GroupExpenseDto,
+  GroupSettlementDto,
+} from "@/validation/expense-settlement";
 import type { GroupDetailDto } from "@/validation/group";
+import type { CreatedInviteDto } from "@/validation/invite";
 import type { CategoryDto, PersonalTransactionDto } from "@/validation/personal";
 import type {
   DashboardReportDto,
@@ -183,9 +187,10 @@ describe("Module M8: Reports & Exports", () => {
     expect(dash.monthSummary).toEqual({
       month: "2026-12",
       incomePaise: 1000000,
-      expensePaise: 100000,
-      netPaise: 900000,
+      expensePaise: 200000,
+      netPaise: 800000,
     });
+    expect(dash.recentGroupActivities.length).toBeGreaterThanOrEqual(1);
     expect(dash.youAreOwedGroupsPaise).toBe(50000);
     expect(dash.youOweGroupsPaise).toBe(0);
     expect(dash.categorySlices.map((c) => c.name)).toEqual([
@@ -256,6 +261,10 @@ describe("Module M8: Reports & Exports", () => {
       name: "Priya",
       email: "priya.m8@example.com",
     });
+    const karan = await registerAndSignInUser({
+      name: "Karan",
+      email: "karan.m8@example.com",
+    });
     const outsider = await registerAndSignInUser({
       name: "Outsider",
       email: "outsider.m8@example.com",
@@ -284,6 +293,19 @@ describe("Module M8: Reports & Exports", () => {
     const groupId = detail.group.id;
     const ownerId = detail.members[0]!.id;
     const karanId = detail.members[1]!.id;
+
+    // Bind Karan's registered user account so Karan can confirm settlement requests
+    const inv = ((
+      await (
+        await apiReq(`/api/v1/groups/${groupId}/invites`, "POST", {
+          cookie: owner.cookie,
+          body: { claimMemberId: karanId },
+        })
+      ).json()
+    ) as { data: CreatedInviteDto }).data;
+    await apiReq(`/api/v1/invites/${inv.rawToken}/accept`, "POST", {
+      cookie: karan.cookie,
+    });
 
     // 1. Non-member receives 404 on group report & export
     expect(
@@ -350,17 +372,27 @@ describe("Module M8: Reports & Exports", () => {
         cookie: owner.cookie,
       });
 
-    await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-        cookie: owner.cookie,
-        headers: { "Idempotency-Key": "m8-g-stl" },
-        body: {
-          fromMemberId: karanId,
-          toMemberId: ownerId,
-          amountPaise: 30000,
-          settledOn: "2026-12-11",
-          note: "UPI partial",
-        },
-      });
+    const stl = ((
+      await (
+        await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
+            cookie: owner.cookie,
+            headers: { "Idempotency-Key": "m8-g-stl" },
+            body: {
+              fromMemberId: karanId,
+              toMemberId: ownerId,
+              amountPaise: 30000,
+              settledOn: "2026-12-11",
+              note: "UPI partial",
+            },
+          })
+      ).json()
+    ) as { data: GroupSettlementDto }).data;
+
+    await apiReq(
+      `/api/v1/groups/${groupId}/settlements/${stl.id}/confirm`,
+      "POST",
+      { cookie: karan.cookie },
+    );
 
     // 2. Date-filtered group report (only Dec 5..31 expense while balances stay full-group)
     const filteredReportRes = await apiReq(

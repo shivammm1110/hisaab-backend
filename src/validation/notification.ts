@@ -5,7 +5,13 @@ import { objectIdStringSchema, paiseAmountSchema } from "./personal";
 
 export const ACTIVITY_CATEGORY_ACTIONS = {
   expense: ["expense_added", "expense_updated", "expense_deleted"],
-  settlement: ["settlement_recorded", "settlement_deleted"],
+  settlement: [
+    "settlement_requested",
+    "settlement_confirmed",
+    "settlement_rejected",
+    "settlement_recorded",
+    "settlement_deleted",
+  ],
   member: [
     "member_added",
     "member_joined",
@@ -94,6 +100,7 @@ export interface NotificationDto {
   groupId: string | null;
   entityType: string | null;
   entityId: string | null;
+  metadata: Record<string, unknown> | null;
   isUnread: boolean;
   readAt: string | null;
   createdAt: string;
@@ -118,6 +125,7 @@ export function toNotificationDto(doc: NotificationDoc): NotificationDto {
     groupId: doc.groupId ? doc.groupId.toHexString() : null,
     entityType: doc.entityType ?? null,
     entityId: doc.entityId ? doc.entityId.toHexString() : null,
+    metadata: doc.metadata ?? null,
     isUnread: doc.readAt == null,
     readAt: doc.readAt ? doc.readAt.toISOString() : null,
     createdAt: doc.createdAt.toISOString(),

@@ -211,6 +211,32 @@ export const expenseRepository = {
     );
   },
 
+  async listActivePaidByMemberIds(
+    options: {
+      memberIds: ObjectId[];
+      startDate?: string;
+      endDate?: string;
+    },
+    session?: ClientSession,
+  ): Promise<ExpenseDoc[]> {
+    if (options.memberIds.length === 0) return [];
+    const { expenses } = await getCollections();
+    const andConditions: Filter<ExpenseDoc>[] = [
+      { "payers.memberId": { $in: options.memberIds } },
+      { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
+    ];
+    if (options.startDate || options.endDate) {
+      const range: Record<string, string> = {};
+      if (options.startDate) range.$gte = options.startDate;
+      if (options.endDate) range.$lte = options.endDate;
+      andConditions.push({ expenseDate: range });
+    }
+    return expenses
+      .find({ $and: andConditions }, { session })
+      .sort({ expenseDate: 1, _id: 1 })
+      .toArray();
+  },
+
   async softDelete(
     groupId: ObjectId,
     expenseId: ObjectId,

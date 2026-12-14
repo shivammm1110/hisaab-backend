@@ -313,7 +313,7 @@ describe("Module M7: Notifications & Activity", () => {
         },
       });
 
-    // 3. Group activity pagination (5 items: group_created, invite_created, member_joined, expense_added, settlement_recorded)
+    // 3. Group activity pagination (5 items: group_created, invite_created, member_joined, expense_added, settlement_requested)
     const act1Res = await apiReq(`/api/v1/groups/${groupId}/activity?limit=2`, "GET", {
         cookie: bob.cookie,
       });
@@ -323,7 +323,7 @@ describe("Module M7: Notifications & Activity", () => {
       meta: { nextCursor: string | null };
     };
     expect(act1.data.items).toHaveLength(2);
-    expect(act1.data.items[0]!.action).toBe("settlement_recorded");
+    expect(act1.data.items[0]!.action).toBe("settlement_requested");
     expect(act1.meta.nextCursor).toBeTruthy();
 
     const act2Res = await apiReq(

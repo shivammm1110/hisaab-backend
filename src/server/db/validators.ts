@@ -149,6 +149,7 @@ const VALIDATOR_SPECS: Array<{
           toMemberId: { bsonType: "objectId" },
           amountPaise: MONEY_INT_SCHEMA,
           settledOn: { bsonType: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+          status: { enum: ["pending", "completed", "rejected"] },
           deletedAt: { bsonType: ["date", "null"] },
         },
       },

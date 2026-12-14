@@ -496,7 +496,7 @@ describe("Module M5: Splitting & Settlements", () => {
       ).status,
     ).toBe(403);
 
-    // 5. Record simplified settlement 1 (Bob -> Owner ₹400) + verify idempotent replay
+    // 5. Initiate settlement 1 (Bob -> Owner ₹400) + verify idempotent replay + starts pending
     const stl1Body = {
       fromMemberId: bobIdHex,
       toMemberId: ownerMemberId,
@@ -505,15 +505,16 @@ describe("Module M5: Splitting & Settlements", () => {
       note: "UPI ref 101",
     };
     const stl1Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-        cookie: bob.cookie,
+        cookie: owner.cookie,
         headers: { "Idempotency-Key": "stl-key-1" },
         body: stl1Body,
       });
     expect(stl1Res.status).toBe(201);
     const stl1 = ((await stl1Res.json()) as { data: GroupSettlementDto }).data;
+    expect(stl1.status).toBe("pending");
 
     const stl1Replay = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-        cookie: bob.cookie,
+        cookie: owner.cookie,
         headers: { "Idempotency-Key": "stl-key-1" },
         body: stl1Body,
       });
@@ -522,7 +523,15 @@ describe("Module M5: Splitting & Settlements", () => {
       stl1.id,
     );
 
-    // Record settlement 2 (Bob -> Alice ₹300)
+    // Duplicate pending settlement request for same (Bob -> Owner) is blocked (409)
+    const dupPendingRes = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
+      cookie: owner.cookie,
+      headers: { "Idempotency-Key": "stl-dup-pending" },
+      body: stl1Body,
+    });
+    expect(dupPendingRes.status).toBe(409);
+
+    // Initiate settlement 2 (Bob -> Alice ₹300)
     const stl2Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
         cookie: alice.cookie,
         headers: { "Idempotency-Key": "stl-key-2" },
@@ -536,6 +545,56 @@ describe("Module M5: Splitting & Settlements", () => {
       });
     expect(stl2Res.status).toBe(201);
     const stl2 = ((await stl2Res.json()) as { data: GroupSettlementDto }).data;
+    expect(stl2.status).toBe("pending");
+
+    // Pending settlements MUST NOT update balances until confirmed by Bob (payer)
+    const balStillPending = ((
+      await (
+        await apiReq(`/api/v1/groups/${groupId}/balances`, "GET", {
+            cookie: owner.cookie,
+          })
+      ).json()
+    ) as { data: GroupBalancesWithPlanDto }).data;
+    expect(balStillPending.outstandingPaise).toBe(70000);
+
+    // Owner/Alice (non-payer) CANNOT confirm Bob's settlement (403)
+    expect(
+      (
+        await apiReq(
+          `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
+          "POST",
+          { cookie: owner.cookie },
+        )
+      ).status,
+    ).toBe(403);
+
+    // Bob confirms stl1 -> completed! Re-confirming returns 409!
+    const confirm1 = await apiReq(
+      `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
+      "POST",
+      { cookie: bob.cookie },
+    );
+    expect(confirm1.status).toBe(200);
+    expect(((await confirm1.json()) as { data: GroupSettlementDto }).data.status).toBe(
+      "completed",
+    );
+    expect(
+      (
+        await apiReq(
+          `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
+          "POST",
+          { cookie: bob.cookie },
+        )
+      ).status,
+    ).toBe(409);
+
+    // Bob confirms stl2 -> group is now 100% settled!
+    const confirm2 = await apiReq(
+      `/api/v1/groups/${groupId}/settlements/${stl2.id}/confirm`,
+      "POST",
+      { cookie: bob.cookie },
+    );
+    expect(confirm2.status).toBe(200);
 
     // Now group is 100% settled!
     const balZero = ((
@@ -562,7 +621,7 @@ describe("Module M5: Splitting & Settlements", () => {
     expect(stlPage.count).toBe(2);
     expect(stlPage.totalSettledPaise).toBe(70000);
 
-    // Alice cannot delete settlement recorded by Bob (403); Owner CAN delete Alice's settlement
+    // Owner cannot delete settlement requested by Alice? Wait: Alice recorded stl2, Owner CAN delete stl2; Alice cannot delete Owner's stl1 (403)
     expect(
       (
         await apiReq(`/api/v1/groups/${groupId}/settlements/${stl1.id}`, "DELETE", {
@@ -591,6 +650,38 @@ describe("Module M5: Splitting & Settlements", () => {
       { fromMemberId: bobIdHex, toMemberId: aliceIdHex, amountPaise: 30000 },
     ]);
 
+    // Alice requests ₹300 again; Bob rejects -> balance stays ₹300
+    const stl3Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
+      cookie: alice.cookie,
+      headers: { "Idempotency-Key": "stl-key-3" },
+      body: {
+        fromMemberId: bobIdHex,
+        toMemberId: aliceIdHex,
+        amountPaise: 30000,
+        settledOn: "2026-12-13",
+      },
+    });
+    expect(stl3Res.status).toBe(201);
+    const stl3 = ((await stl3Res.json()) as { data: GroupSettlementDto }).data;
+    const reject3 = await apiReq(
+      `/api/v1/groups/${groupId}/settlements/${stl3.id}/reject`,
+      "POST",
+      { cookie: bob.cookie, body: { note: "Incorrect amount" } },
+    );
+    expect(reject3.status).toBe(200);
+    expect(((await reject3.json()) as { data: GroupSettlementDto }).data.status).toBe(
+      "rejected",
+    );
+
+    const balAfterReject = ((
+      await (
+        await apiReq(`/api/v1/groups/${groupId}/balances`, "GET", {
+          cookie: owner.cookie,
+        })
+      ).json()
+    ) as { data: GroupBalancesWithPlanDto }).data;
+    expect(balAfterReject.outstandingPaise).toBe(30000);
+
     // Check activities recorded
     const activities = await harness.db
       .collection("groupActivities")
@@ -599,7 +690,9 @@ describe("Module M5: Splitting & Settlements", () => {
     const actions = new Set(activities.map((a) => a.action));
     expect(actions.has("expense_added")).toBe(true);
     expect(actions.has("expense_updated")).toBe(true);
-    expect(actions.has("settlement_recorded")).toBe(true);
+    expect(actions.has("settlement_requested")).toBe(true);
+    expect(actions.has("settlement_confirmed")).toBe(true);
+    expect(actions.has("settlement_rejected")).toBe(true);
     expect(actions.has("settlement_deleted")).toBe(true);
   });
 });
