@@ -13,6 +13,7 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "incremental": true,
+    "types": ["node"],
     "paths": {
       "@/*": ["./src/*"]
     }
