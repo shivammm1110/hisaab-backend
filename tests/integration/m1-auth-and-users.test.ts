@@ -75,14 +75,31 @@ describe("M1 Authentication & Users API (Real MongoDB Replica Set)", () => {
       name: "Priya Verma",
       email: "priya@example.com",
       password: "password123",
+      phone: "9811111111",
     });
     expect(weakRes.status).toBe(400);
+
+    // 1b. Missing or non-10-digit phone rejected
+    const missingPhoneRes = await callApi("/api/auth/sign-up/email", "POST", {
+      name: "Priya Verma",
+      email: "priya@example.com",
+      password: "PriyaStrongPassword#2026",
+    });
+    expect(missingPhoneRes.status).toBe(400);
+    const badPhoneRes = await callApi("/api/auth/sign-up/email", "POST", {
+      name: "Priya Verma",
+      email: "priya@example.com",
+      password: "PriyaStrongPassword#2026",
+      phone: "98765",
+    });
+    expect(badPhoneRes.status).toBe(400);
 
     // 2. Valid registration sends 6-digit verification OTP
     const signUpRes = await callApi("/api/auth/sign-up/email", "POST", {
       name: "Priya Verma",
       email: "priya@example.com",
       password: "PriyaStrongPassword#2026",
+      phone: "9811111111",
     });
     expect(signUpRes.status).toBe(200);
 
@@ -136,6 +153,7 @@ describe("M1 Authentication & Users API (Real MongoDB Replica Set)", () => {
       name: "Asha Patel",
       email: "asha@example.com",
       password: "AshaInitialPassword#2026",
+      phone: "9822222222",
     });
     const verifyOtp = getOutboxEmails()[0]!.otp!;
     const verifyRes = await callApi("/api/auth/email-otp/verify-email", "POST", {
@@ -251,6 +269,7 @@ describe("M1 Authentication & Users API (Real MongoDB Replica Set)", () => {
       name: "Bilal Khan",
       email: "bilal@example.com",
       password: "BilalStrongPassword#2026",
+      phone: "9833333333",
     });
     const verifyOtp = getOutboxEmails()[0]!.otp!;
     const verifyRes = await callApi("/api/auth/email-otp/verify-email", "POST", {
@@ -328,6 +347,7 @@ describe("M1 Authentication & Users API (Real MongoDB Replica Set)", () => {
       name: "Test Otp User",
       email: "testotp@example.com",
       password: "TestOtpStrongPassword#2026",
+      phone: "9844444444",
     });
     expect(signUpRes.status).toBe(200);
 

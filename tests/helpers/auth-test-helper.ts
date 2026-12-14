@@ -4,6 +4,12 @@ import { extractCookieHeader, getTestServer } from "./mongo-test-env";
 
 export const TEST_ORIGIN = "http://localhost:3000";
 
+let testPhoneSeq = 0;
+function nextTestPhone10Digits(): string {
+  testPhoneSeq += 1;
+  return `8${String(testPhoneSeq).padStart(9, "0")}`;
+}
+
 export function apiReq(
   path: string,
   method: string,
@@ -16,14 +22,17 @@ export async function registerAndSignInUser(params: {
   name: string;
   email: string;
   password?: string;
+  phone?: string;
 }): Promise<{ cookie: string; userId: string; email: string }> {
   const password = params.password ?? "HisaabStrong#2026";
+  const phone = params.phone ?? nextTestPhone10Digits();
 
   const signUpRes = await apiReq("/api/auth/sign-up/email", "POST", {
     body: {
       name: params.name,
       email: params.email,
       password,
+      phone,
     },
   });
   if (signUpRes.status !== 200) {

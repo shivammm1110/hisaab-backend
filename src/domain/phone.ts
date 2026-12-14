@@ -2,6 +2,19 @@ import { AppError } from "@/server/api/errors";
 
 const ALLOWED_CHARS_REGEX = /^[+\d\s().-]+$/;
 const E164_REGEX = /^\+[1-9]\d{6,14}$/;
+const STRICT_TEN_DIGIT_REGEX = /^\d{10}$/;
+
+/**
+ * Validates strictly a 10-digit mobile number (e.g. "9876543210") for account registration
+ * and normalizes it to canonical India E.164 ("+919876543210"). Returns null otherwise.
+ */
+export function tryNormalizeStrictTenDigitPhone(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!STRICT_TEN_DIGIT_REGEX.test(trimmed)) {
+    return null;
+  }
+  return `+91${trimmed}`;
+}
 
 /**
  * Normalizes Indian & international phone inputs into canonical E.164 (e.g. "+919876543210").

@@ -69,7 +69,7 @@ describe("Phone signup, phone user search & direct registered member addition", 
     const alice = await registerUserWithPhone({
       name: "Alice Verma",
       email: "alice.phone@example.com",
-      phone: "+91 98765 43210",
+      phone: "9876543210",
     });
     const bob = await registerUserWithPhone({
       name: "Bob Nair",
@@ -79,7 +79,7 @@ describe("Phone signup, phone user search & direct registered member addition", 
     const charlie = await registerUserWithPhone({
       name: "Charlie Rao",
       email: "charlie.phone@example.com",
-      phone: "09988776655",
+      phone: "9988776655",
     });
 
     // 1. Canonical phone stored & returned on /api/v1/me
@@ -90,13 +90,54 @@ describe("Phone signup, phone user search & direct registered member addition", 
     ) as { data: UserDto }).data;
     expect(aliceMe.phone).toBe("+919876543210");
 
-    // 2. Duplicate phone in different format rejected cleanly at sign-up
+    // 1b. Non-10-digit or missing phone rejected on sign-up
+    for (const invalidPhone of ["", "98765", "+91 98765 43210", "09876543210"]) {
+      const badRes = await apiReq("/api/auth/sign-up/email", "POST", {
+        body: {
+          name: "Bad Phone",
+          email: "bad.phone@example.com",
+          password: "HisaabStrong#2026",
+          ...(invalidPhone ? { phone: invalidPhone } : {}),
+        },
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 1c. Sign in with BOTH 10-digit phone number AND email via /api/auth/sign-in/identifier
+    const phoneLoginRes = await apiReq("/api/auth/sign-in/identifier", "POST", {
+      body: {
+        identifier: "9876543210",
+        password: "HisaabStrong#2026",
+      },
+    });
+    expect(phoneLoginRes.status).toBe(200);
+    const phoneCookie = extractCookieHeader(phoneLoginRes);
+    expect(phoneCookie.length).toBeGreaterThan(0);
+
+    const emailLoginRes = await apiReq("/api/auth/sign-in/identifier", "POST", {
+      body: {
+        identifier: "alice.phone@example.com",
+        password: "HisaabStrong#2026",
+      },
+    });
+    expect(emailLoginRes.status).toBe(200);
+
+    // Wrong password for phone login rejected with 401
+    const wrongPwPhone = await apiReq("/api/auth/sign-in/identifier", "POST", {
+      body: {
+        identifier: "9876543210",
+        password: "WrongPassword#2026",
+      },
+    });
+    expect(wrongPwPhone.status).toBe(401);
+
+    // 2. Duplicate 10-digit phone rejected cleanly at sign-up
     const dupRes = await apiReq("/api/auth/sign-up/email", "POST", {
       body: {
         name: "Imposter",
         email: "imp@example.com",
         password: "HisaabStrong#2026",
-        phone: "09876543210",
+        phone: "9876543210",
       },
     });
     expect(dupRes.status).toBe(400);

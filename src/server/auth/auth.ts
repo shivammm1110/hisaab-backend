@@ -4,7 +4,7 @@ import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { createAuthMiddleware } from "better-auth/api";
 import { emailOTP } from "better-auth/plugins";
 import type { Db } from "mongodb";
-import { tryNormalizePhoneNumber } from "@/domain/phone";
+import { tryNormalizePhoneNumber, tryNormalizeStrictTenDigitPhone } from "@/domain/phone";
 import { getEnv } from "@/lib/env";
 import { getDb, getMongoClient } from "@/server/db/client";
 import { sendTransactionalEmail } from "@/server/email/mailer";
@@ -240,34 +240,26 @@ async function createAuthInstance() {
           }
         }
 
-        // Check duplicate email & phone number on sign-up with clear user-facing errors
+        // Require & enforce unique 10-digit phone number + unique email on sign-up
         if (ctx.path === "/sign-up/email" && body) {
           const normalizedEmail =
             typeof body.email === "string"
               ? body.email.trim().toLowerCase()
               : null;
 
-          let normalizedPhone: string | null = null;
-          if (body.phone !== undefined && body.phone !== null) {
-            if (typeof body.phone !== "string") {
-              throw new APIError("BAD_REQUEST", {
-                message: "Invalid mobile number format.",
-              });
-            }
-            const rawPhone = body.phone.trim();
-            if (rawPhone.length > 0) {
-              normalizedPhone = tryNormalizePhoneNumber(rawPhone);
-              if (!normalizedPhone) {
-                throw new APIError("BAD_REQUEST", {
-                  message:
-                    "Enter a valid mobile number (e.g. 9876543210 or +91 9876543210).",
-                });
-              }
-              body.phone = normalizedPhone;
-            } else {
-              delete body.phone;
-            }
+          if (typeof body.phone !== "string" || body.phone.trim().length === 0) {
+            throw new APIError("BAD_REQUEST", {
+              message: "Phone number is required. Enter a 10-digit phone number.",
+            });
           }
+
+          const normalizedPhone = tryNormalizeStrictTenDigitPhone(body.phone);
+          if (!normalizedPhone) {
+            throw new APIError("BAD_REQUEST", {
+              message: "Phone number must be exactly 10 digits.",
+            });
+          }
+          body.phone = normalizedPhone;
 
           const [existingEmailUser, existingPhoneUser] = await Promise.all([
             normalizedEmail
@@ -282,18 +274,16 @@ async function createAuthInstance() {
                   { projection: { _id: 1 } },
                 )
               : null,
-            normalizedPhone
-              ? db.collection("users").findOne(
-                  {
-                    phone: normalizedPhone,
-                    $or: [
-                      { deletedAt: { $exists: false } },
-                      { deletedAt: null },
-                    ],
-                  },
-                  { projection: { _id: 1 } },
-                )
-              : null,
+            db.collection("users").findOne(
+              {
+                phone: normalizedPhone,
+                $or: [
+                  { deletedAt: { $exists: false } },
+                  { deletedAt: null },
+                ],
+              },
+              { projection: { _id: 1 } },
+            ),
           ]);
 
           if (existingEmailUser && existingPhoneUser) {
