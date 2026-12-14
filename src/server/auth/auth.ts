@@ -95,8 +95,8 @@ async function createAuthInstance() {
         enabled: false,
       },
     },
-    // Auth endpoints enforce per-IP sliding-window limits in `auth.routes.ts`;
-    // disable Better Auth's built-in limiter (3 req/10s & shared proxy bucket in production).
+    // Auth endpoints enforce 60 req/60s per client IP in `auth.routes.ts`;
+    // keep Better Auth's stricter built-in 3 req/10s limiter disabled.
     rateLimit: {
       enabled: false,
     },
@@ -228,8 +228,8 @@ async function createAuthInstance() {
         sendVerificationOnSignUp: !env.devSkipEmailVerification,
         overrideDefaultEmailVerification: true,
         rateLimit: {
-          window: 60, // 60-second resend cooldown (Section B M1)
-          max: 1,
+          window: 60,
+          max: 5,
         },
         async sendVerificationOTP({ email, otp, type }) {
           const subject =
