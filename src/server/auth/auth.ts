@@ -240,37 +240,79 @@ async function createAuthInstance() {
           }
         }
 
-        // Normalize & enforce unique phone number on sign-up when provided
-        if (ctx.path === "/sign-up/email" && body && body.phone !== undefined && body.phone !== null) {
-          if (typeof body.phone !== "string") {
+        // Check duplicate email & phone number on sign-up with clear user-facing errors
+        if (ctx.path === "/sign-up/email" && body) {
+          const normalizedEmail =
+            typeof body.email === "string"
+              ? body.email.trim().toLowerCase()
+              : null;
+
+          let normalizedPhone: string | null = null;
+          if (body.phone !== undefined && body.phone !== null) {
+            if (typeof body.phone !== "string") {
+              throw new APIError("BAD_REQUEST", {
+                message: "Invalid mobile number format.",
+              });
+            }
+            const rawPhone = body.phone.trim();
+            if (rawPhone.length > 0) {
+              normalizedPhone = tryNormalizePhoneNumber(rawPhone);
+              if (!normalizedPhone) {
+                throw new APIError("BAD_REQUEST", {
+                  message:
+                    "Enter a valid mobile number (e.g. 9876543210 or +91 9876543210).",
+                });
+              }
+              body.phone = normalizedPhone;
+            } else {
+              delete body.phone;
+            }
+          }
+
+          const [existingEmailUser, existingPhoneUser] = await Promise.all([
+            normalizedEmail
+              ? db.collection("users").findOne(
+                  {
+                    email: normalizedEmail,
+                    $or: [
+                      { deletedAt: { $exists: false } },
+                      { deletedAt: null },
+                    ],
+                  },
+                  { projection: { _id: 1 } },
+                )
+              : null,
+            normalizedPhone
+              ? db.collection("users").findOne(
+                  {
+                    phone: normalizedPhone,
+                    $or: [
+                      { deletedAt: { $exists: false } },
+                      { deletedAt: null },
+                    ],
+                  },
+                  { projection: { _id: 1 } },
+                )
+              : null,
+          ]);
+
+          if (existingEmailUser && existingPhoneUser) {
             throw new APIError("BAD_REQUEST", {
-              message: "Invalid mobile number format.",
+              message:
+                "An account with this email and phone number already exists. Please try another email and phone number.",
             });
           }
-          const rawPhone = body.phone.trim();
-          if (rawPhone.length > 0) {
-            const normalizedPhone = tryNormalizePhoneNumber(rawPhone);
-            if (!normalizedPhone) {
-              throw new APIError("BAD_REQUEST", {
-                message:
-                  "Enter a valid mobile number (e.g. 9876543210 or +91 9876543210).",
-              });
-            }
-            const existingPhoneUser = await db.collection("users").findOne(
-              {
-                phone: normalizedPhone,
-                $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }],
-              },
-              { projection: { _id: 1 } },
-            );
-            if (existingPhoneUser) {
-              throw new APIError("BAD_REQUEST", {
-                message: "An account with this phone number already exists.",
-              });
-            }
-            body.phone = normalizedPhone;
-          } else {
-            delete body.phone;
+          if (existingEmailUser) {
+            throw new APIError("BAD_REQUEST", {
+              message:
+                "An account with this email already exists. Please try another email.",
+            });
+          }
+          if (existingPhoneUser) {
+            throw new APIError("BAD_REQUEST", {
+              message:
+                "An account with this phone number already exists. Please try another phone number.",
+            });
           }
         }
 

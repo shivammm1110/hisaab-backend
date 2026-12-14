@@ -130,6 +130,10 @@ export async function ensureIndexes(db: Db): Promise<void> {
       { groupId: 1, "splits.memberId": 1 },
       { name: "expenses_splits_member" },
     ),
+    db.collection("expenses").createIndex(
+      { "payers.memberId": 1, deletedAt: 1, expenseDate: 1 },
+      { name: "expenses_payers_user_date" },
+    ),
 
     // 11. settlements
     db.collection("settlements").createIndex(
@@ -147,6 +151,22 @@ export async function ensureIndexes(db: Db): Promise<void> {
     db.collection("settlements").createIndex(
       { toMemberId: 1, deletedAt: 1 },
       { name: "settlements_to_member" },
+    ),
+    db.collection("settlements").createIndex(
+      { groupId: 1, status: 1, deletedAt: 1 },
+      { name: "settlements_group_status" },
+    ),
+    db.collection("settlements").createIndex(
+      { toMemberId: 1, status: 1, deletedAt: 1, settledOn: 1 },
+      { name: "settlements_to_status_date" },
+    ),
+    db.collection("settlements").createIndex(
+      { groupId: 1, fromMemberId: 1, toMemberId: 1 },
+      {
+        name: "settlements_unique_active_pending",
+        unique: true,
+        partialFilterExpression: { status: "pending", deletedAt: null },
+      },
     ),
 
     // 12. notifications

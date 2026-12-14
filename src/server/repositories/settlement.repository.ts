@@ -1,6 +1,10 @@
 import { ClientSession, Filter, ObjectId } from "mongodb";
 import { AppError, isMongoDuplicateKeyError } from "@/server/api/errors";
-import { getCollections, SettlementDoc } from "@/server/db/collections";
+import {
+  getCollections,
+  SettlementDoc,
+  SettlementStatus,
+} from "@/server/db/collections";
 import {
   buildDateCursorOrFilter,
   DateIdCursor,
@@ -10,8 +14,13 @@ import {
 export interface GroupSettlementFilterOptions {
   groupId: ObjectId;
   memberId?: ObjectId;
+  status?: SettlementStatus;
   startDate?: string;
   endDate?: string;
+}
+
+function completedStatusFilter(): Filter<SettlementDoc> {
+  return { $or: [{ status: "completed" }, { status: { $exists: false } }] };
 }
 
 function buildActiveSettlementFilter(
@@ -22,6 +31,13 @@ function buildActiveSettlementFilter(
     { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
   ];
 
+  if (filters.status) {
+    if (filters.status === "completed") {
+      andConditions.push(completedStatusFilter());
+    } else {
+      andConditions.push({ status: filters.status });
+    }
+  }
   if (filters.memberId) {
     andConditions.push({
       $or: [
@@ -82,7 +98,10 @@ export const settlementRepository = {
     session?: ClientSession,
   ): Promise<{ totalSettledPaise: number; count: number }> {
     const { settlements } = await getCollections();
-    const baseFilter = buildActiveSettlementFilter(options);
+    const baseFilter = buildActiveSettlementFilter({
+      ...options,
+      status: options.status ?? "completed",
+    });
 
     const rows = await settlements
       .aggregate<{ totalSettledPaise: number; count: number }>(
@@ -122,6 +141,52 @@ export const settlementRepository = {
     );
   },
 
+  async findPendingBetweenMembers(
+    groupId: ObjectId,
+    fromMemberId: ObjectId,
+    toMemberId: ObjectId,
+    session?: ClientSession,
+  ): Promise<SettlementDoc | null> {
+    const { settlements } = await getCollections();
+    return settlements.findOne(
+      {
+        groupId,
+        fromMemberId,
+        toMemberId,
+        status: "pending",
+        $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+      },
+      { session },
+    );
+  },
+
+  async listCompletedIncomingForMemberIds(
+    options: {
+      memberIds: ObjectId[];
+      startDate?: string;
+      endDate?: string;
+    },
+    session?: ClientSession,
+  ): Promise<SettlementDoc[]> {
+    if (options.memberIds.length === 0) return [];
+    const { settlements } = await getCollections();
+    const andConditions: Filter<SettlementDoc>[] = [
+      { toMemberId: { $in: options.memberIds } },
+      { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
+      completedStatusFilter(),
+    ];
+    if (options.startDate || options.endDate) {
+      const range: Record<string, string> = {};
+      if (options.startDate) range.$gte = options.startDate;
+      if (options.endDate) range.$lte = options.endDate;
+      andConditions.push({ settledOn: range });
+    }
+    return settlements
+      .find({ $and: andConditions }, { session })
+      .sort({ settledOn: 1, _id: 1 })
+      .toArray();
+  },
+
   async create(
     data: Omit<SettlementDoc, "_id">,
     session: ClientSession,
@@ -135,6 +200,15 @@ export const settlementRepository = {
       await settlements.insertOne(doc, { session });
     } catch (err) {
       if (isMongoDuplicateKeyError(err)) {
+        const message = err instanceof Error ? err.message : "";
+        if (
+          message.includes("settlements_unique_active_pending") ||
+          message.includes("fromMemberId")
+        ) {
+          throw AppError.conflict(
+            "A pending settlement request already exists between these members.",
+          );
+        }
         throw AppError.badRequest(
           "A settlement with this Idempotency-Key already exists in this group.",
           { header: "Idempotency-Key" },
@@ -143,6 +217,35 @@ export const settlementRepository = {
       throw err;
     }
     return doc;
+  },
+
+  async transitionPendingStatus(
+    options: {
+      groupId: ObjectId;
+      settlementId: ObjectId;
+      nextStatus: "completed" | "rejected";
+      respondedByMemberId: ObjectId;
+      now: Date;
+    },
+    session: ClientSession,
+  ): Promise<SettlementDoc | null> {
+    const { settlements } = await getCollections();
+    return settlements.findOneAndUpdate(
+      {
+        _id: options.settlementId,
+        groupId: options.groupId,
+        status: "pending",
+        $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+      },
+      {
+        $set: {
+          status: options.nextStatus,
+          respondedByMemberId: options.respondedByMemberId,
+          respondedAt: options.now,
+        },
+      },
+      { returnDocument: "after", session },
+    );
   },
 
   async softDelete(

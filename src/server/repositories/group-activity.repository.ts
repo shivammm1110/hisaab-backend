@@ -24,6 +24,20 @@ export const groupActivityRepository = {
     return doc;
   },
 
+  async listRecentForGroups(
+    groupIds: ObjectId[],
+    limit = 20,
+    session?: ClientSession,
+  ): Promise<GroupActivityDoc[]> {
+    if (groupIds.length === 0) return [];
+    const { groupActivities } = await getCollections();
+    return groupActivities
+      .find({ groupId: { $in: groupIds } }, { session })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit)
+      .toArray();
+  },
+
   async listRecentForGroup(
     groupId: ObjectId,
     limit = 25,
@@ -103,5 +117,30 @@ export const groupActivityRepository = {
     }));
     await notifications.insertMany(withIds, { session });
     return withIds;
+  },
+
+  async markSettlementRequestNotificationsResponded(
+    options: {
+      settlementId: ObjectId;
+      nextStatus: "completed" | "rejected";
+      now: Date;
+    },
+    session: ClientSession,
+  ): Promise<void> {
+    const { notifications } = await getCollections();
+    await notifications.updateMany(
+      {
+        entityId: options.settlementId,
+        type: "settlement_request",
+      },
+      {
+        $set: {
+          readAt: options.now,
+          "metadata.status": options.nextStatus,
+          "metadata.respondedAt": options.now.toISOString(),
+        },
+      },
+      { session },
+    );
   },
 };

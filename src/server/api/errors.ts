@@ -10,6 +10,7 @@ export type ErrorCode =
   | "VALIDATION_FAILED"
   | "SPLIT_MISMATCH"
   | "OVERPAYMENT"
+  | "CONFLICT"
   | "RATE_LIMITED"
   | "INTERNAL";
 
@@ -73,6 +74,13 @@ export class AppError extends Error {
 
   static overpayment(message: string): AppError {
     return new AppError(422, "OVERPAYMENT", message);
+  }
+
+  static conflict(
+    message: string,
+    details?: Record<string, unknown>,
+  ): AppError {
+    return new AppError(409, "CONFLICT", message, details);
   }
 
   static rateLimited(message = "Too many requests. Please wait a moment."): AppError {

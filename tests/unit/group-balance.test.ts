@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ObjectId } from "mongodb";
-import { computeGroupBalances, getMemberNetPaise } from "@/domain/balance";
+import {
+  computeGroupBalances,
+  getMemberNetPaise,
+  isSettlementCompleted,
+} from "@/domain/balance";
 import {
   ExpenseDoc,
   GroupMemberDoc,
@@ -145,5 +149,87 @@ describe("Module M3: Group balance calculation & Zod validation", () => {
     expect(updateGroupSchema.safeParse({}).success).toBe(false);
     expect(changeMemberRoleSchema.safeParse({ role: "admin" }).success).toBe(true);
     expect(changeMemberRoleSchema.safeParse({ role: "superadmin" }).success).toBe(false);
+  });
+
+  it("ignores pending and rejected settlements in balance computation while preserving legacy completed records", () => {
+    const groupId = new ObjectId();
+    const payerA = makeMember("PersonA", 1);
+    const receiverB = makeMember("PersonB", 0);
+    payerA.groupId = groupId;
+    receiverB.groupId = groupId;
+
+    const expenses: ExpenseDoc[] = [
+      {
+        _id: new ObjectId(),
+        groupId,
+        title: "Shared Stay",
+        totalPaise: 200000,
+        splitType: "equal",
+        categoryId: new ObjectId(),
+        expenseDate: "2026-12-10",
+        note: "",
+        createdById: receiverB._id,
+        version: 1,
+        idempotencyKey: "bal-exp-1",
+        payers: [{ memberId: receiverB._id, paidPaise: 200000 }],
+        splits: [
+          { memberId: receiverB._id, owedPaise: 100000 },
+          { memberId: payerA._id, owedPaise: 100000 },
+        ],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+    ];
+
+    const pendingStl: SettlementDoc = {
+      _id: new ObjectId(),
+      groupId,
+      fromMemberId: payerA._id,
+      toMemberId: receiverB._id,
+      amountPaise: 100000,
+      note: "pending req",
+      settledOn: "2026-12-11",
+      status: "pending",
+      createdById: receiverB._id,
+      idempotencyKey: "stl-pending",
+      createdAt: new Date(),
+      deletedAt: null,
+    };
+    const rejectedStl: SettlementDoc = {
+      ...pendingStl,
+      _id: new ObjectId(),
+      status: "rejected",
+      idempotencyKey: "stl-rejected",
+    };
+
+    expect(isSettlementCompleted(pendingStl)).toBe(false);
+    expect(isSettlementCompleted(rejectedStl)).toBe(false);
+
+    const beforeConfirm = computeGroupBalances({
+      members: [receiverB, payerA],
+      expenses,
+      settlements: [pendingStl, rejectedStl],
+    });
+    expect(beforeConfirm.outstandingPaise).toBe(100000);
+    expect(getMemberNetPaise(beforeConfirm, payerA._id.toHexString())).toBe(-100000);
+    expect(getMemberNetPaise(beforeConfirm, receiverB._id.toHexString())).toBe(100000);
+
+    const confirmedStl: SettlementDoc = {
+      ...pendingStl,
+      _id: new ObjectId(),
+      status: "completed",
+      idempotencyKey: "stl-completed",
+    };
+    expect(isSettlementCompleted(confirmedStl)).toBe(true);
+
+    const afterConfirm = computeGroupBalances({
+      members: [receiverB, payerA],
+      expenses,
+      settlements: [rejectedStl, confirmedStl],
+    });
+    expect(afterConfirm.outstandingPaise).toBe(0);
+    expect(getMemberNetPaise(afterConfirm, payerA._id.toHexString())).toBe(0);
+    expect(getMemberNetPaise(afterConfirm, receiverB._id.toHexString())).toBe(0);
   });
 });

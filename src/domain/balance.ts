@@ -35,6 +35,12 @@ export function orderGroupMembersDeterministic(
  * netPaise = paidPaise - owedPaise + outSettlementPaise - inSettlementPaise.
  * Guaranteed zero-sum across all group members when expenses/settlements balance.
  */
+export function isSettlementCompleted(
+  st: Pick<SettlementDoc, "status" | "deletedAt">,
+): boolean {
+  return !st.deletedAt && (st.status === undefined || st.status === "completed");
+}
+
 export function computeGroupBalances(params: {
   members: readonly GroupMemberDoc[];
   expenses: readonly ExpenseDoc[];
@@ -63,7 +69,7 @@ export function computeGroupBalances(params: {
   }
 
   for (const st of params.settlements) {
-    if (st.deletedAt) continue;
+    if (!isSettlementCompleted(st)) continue;
     const fromId = st.fromMemberId.toHexString();
     const toId = st.toMemberId.toHexString();
     outBy.set(fromId, (outBy.get(fromId) ?? 0) + st.amountPaise);

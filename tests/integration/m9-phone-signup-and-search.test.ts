@@ -100,6 +100,40 @@ describe("Phone signup, phone user search & direct registered member addition", 
       },
     });
     expect(dupRes.status).toBe(400);
+    const dupPhoneBody = (await dupRes.json()) as { message?: string };
+    expect(dupPhoneBody.message).toContain(
+      "An account with this phone number already exists",
+    );
+
+    // 2b. Duplicate email rejected cleanly with explicit message
+    const dupEmailRes = await apiReq("/api/auth/sign-up/email", "POST", {
+      body: {
+        name: "Imposter Email",
+        email: "alice.phone@example.com",
+        password: "HisaabStrong#2026",
+        phone: "9900001122",
+      },
+    });
+    expect(dupEmailRes.status).toBe(400);
+    const dupEmailBody = (await dupEmailRes.json()) as { message?: string };
+    expect(dupEmailBody.message).toContain(
+      "An account with this email already exists",
+    );
+
+    // 2c. Duplicate both email & phone returns combined message
+    const dupBothRes = await apiReq("/api/auth/sign-up/email", "POST", {
+      body: {
+        name: "Imposter Both",
+        email: "alice.phone@example.com",
+        password: "HisaabStrong#2026",
+        phone: "9876543210",
+      },
+    });
+    expect(dupBothRes.status).toBe(400);
+    const dupBothBody = (await dupBothRes.json()) as { message?: string };
+    expect(dupBothBody.message).toContain(
+      "email and phone number already exists",
+    );
 
     // 3. Search by phone number returns name without leaking email
     const foundRes = await apiReq(

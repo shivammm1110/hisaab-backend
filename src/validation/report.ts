@@ -6,7 +6,7 @@ import {
   MonthlySummaryPointDto,
 } from "@/domain/report";
 import { isValidCalendarDate, isValidYearMonth } from "@/lib/dates";
-import { GroupListItemDto } from "./group";
+import { GroupActivityDto, GroupListItemDto } from "./group";
 import { PersonalTransactionDto } from "./personal";
 
 export const dashboardQuerySchema = z
@@ -56,6 +56,7 @@ export interface DashboardReportDto {
   categorySlices: CategorySpendSliceDto[];
   sixMonthTrend: MonthlySummaryPointDto[];
   recentTransactions: PersonalTransactionDto[];
+  recentGroupActivities: GroupActivityDto[];
   topGroups: GroupListItemDto[];
   isCompletelyEmpty: boolean;
 }

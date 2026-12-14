@@ -7,6 +7,7 @@ import {
   CategoryDoc,
   ExpenseDoc,
   SettlementDoc,
+  SettlementStatus,
   SplitType,
 } from "@/server/db/collections";
 import {
@@ -16,6 +17,17 @@ import {
 } from "./personal";
 
 export const splitTypeSchema = z.enum(["equal", "exact", "percentage", "shares"]);
+export const settlementStatusSchema = z.enum(["pending", "completed", "rejected"]);
+
+export const rejectSettlementSchema = z
+  .object({
+    note: z
+      .string()
+      .trim()
+      .max(240, "Note must be at most 240 characters.")
+      .optional(),
+  })
+  .strict();
 
 export const expensePayerInputSchema = z
   .object({
@@ -191,6 +203,7 @@ export const createSettlementSchema = z
 export const listSettlementsQuerySchema = z
   .object({
     memberId: objectIdStringSchema.optional(),
+    status: settlementStatusSchema.optional(),
     startDate: z
       .string()
       .trim()
@@ -267,6 +280,10 @@ export interface GroupSettlementDto {
   amountPaise: number;
   note: string;
   settledOn: string;
+  status: SettlementStatus;
+  requestedByMemberId: string;
+  respondedByMemberId: string | null;
+  respondedAt: string | null;
   createdById: string;
   createdAt: string;
   deletedAt: string | null;
@@ -336,6 +353,12 @@ export function toGroupSettlementDto(doc: SettlementDoc): GroupSettlementDto {
     amountPaise: doc.amountPaise,
     note: doc.note,
     settledOn: doc.settledOn,
+    status: doc.status ?? "completed",
+    requestedByMemberId: (doc.requestedByMemberId ?? doc.createdById).toHexString(),
+    respondedByMemberId: doc.respondedByMemberId
+      ? doc.respondedByMemberId.toHexString()
+      : null,
+    respondedAt: doc.respondedAt ? doc.respondedAt.toISOString() : null,
     createdById: doc.createdById.toHexString(),
     createdAt: doc.createdAt.toISOString(),
     deletedAt: doc.deletedAt ? doc.deletedAt.toISOString() : null,

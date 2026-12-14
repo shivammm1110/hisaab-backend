@@ -1,10 +1,12 @@
-import { computeGroupBalances } from "@/domain/balance";
+import { computeGroupBalances, isSettlementCompleted } from "@/domain/balance";
 import {
   buildGroupCsv,
   buildPersonalCsv,
   sanitizeDownloadSlug,
 } from "@/domain/csv";
 import {
+  buildCategorySlicesFromTotals,
+  computeDashboardGroupContribution,
   computeGroupReportMetrics,
   computePersonalReportMetrics,
   MonthlySummaryPointDto,
@@ -15,12 +17,15 @@ import {
   todayCalendarDate,
 } from "@/lib/dates";
 import { AuthenticatedActor } from "@/server/auth/require-user";
-import { CategoryDoc } from "@/server/db/collections";
+import { CategoryDoc, parseObjectId } from "@/server/db/collections";
 import { categoryRepository } from "@/server/repositories/category.repository";
+import { expenseRepository } from "@/server/repositories/expense.repository";
+import { groupActivityRepository } from "@/server/repositories/group-activity.repository";
 import { groupRepository } from "@/server/repositories/group.repository";
 import { personalTransactionRepository } from "@/server/repositories/personal-transaction.repository";
+import { settlementRepository } from "@/server/repositories/settlement.repository";
 import { groupService } from "@/server/services/group.service";
-import { toGroupBalancesDto } from "@/validation/group";
+import { toGroupActivityDto, toGroupBalancesDto } from "@/validation/group";
 import {
   toCategoryDto,
   toPersonalTransactionDto,
@@ -148,7 +153,82 @@ export const reportService = {
       transactions: monthTransactions,
       categoriesById,
     });
-    const sixMonthTrend = buildTrendSeries(trendMonths, monthlyTotalsMap);
+
+    const userMemberIdHexSet = new Set(allGroups.map((g) => g.callerMember.id));
+    const userMemberObjectIds = allGroups.map((g) =>
+      parseObjectId(g.callerMember.id, "memberId"),
+    );
+    const groupObjectIds = allGroups.map((g) =>
+      parseObjectId(g.group.id, "groupId"),
+    );
+    const groupNameById = new Map(
+      allGroups.map((g) => [g.group.id, g.group.name]),
+    );
+
+    const [
+      groupExpensesForTrend,
+      completedIncomingSettlementsForTrend,
+      recentGroupActivityDocs,
+    ] = await Promise.all([
+      expenseRepository.listActivePaidByMemberIds({
+        memberIds: userMemberObjectIds,
+        startDate: trendStart,
+        endDate: monthBounds.endDate,
+      }),
+      settlementRepository.listCompletedIncomingForMemberIds({
+        memberIds: userMemberObjectIds,
+        startDate: trendStart,
+        endDate: monthBounds.endDate,
+      }),
+      groupActivityRepository.listRecentForGroups(groupObjectIds, 15),
+    ]);
+
+    const groupContrib = computeDashboardGroupContribution({
+      month,
+      userMemberIds: userMemberIdHexSet,
+      groupExpenses: groupExpensesForTrend,
+      settlements: completedIncomingSettlementsForTrend,
+    });
+
+    const mergedMonthlyTotals = new Map<
+      string,
+      { incomePaise: number; expensePaise: number }
+    >();
+    for (const [ym, entry] of monthlyTotalsMap.entries()) {
+      mergedMonthlyTotals.set(ym, { ...entry });
+    }
+    for (const [ym, gEntry] of groupContrib.monthlyTotals.entries()) {
+      const existing = mergedMonthlyTotals.get(ym) ?? {
+        incomePaise: 0,
+        expensePaise: 0,
+      };
+      existing.incomePaise += gEntry.incomePaise;
+      existing.expensePaise += gEntry.expensePaise;
+      mergedMonthlyTotals.set(ym, existing);
+    }
+
+    const totalIncomePaise =
+      monthMetrics.totalIncomePaise + groupContrib.monthGroupIncomePaise;
+    const totalExpensePaise =
+      monthMetrics.totalExpensePaise + groupContrib.monthGroupExpensePaise;
+
+    const mergedCatTotals = new Map<string, number>();
+    for (const slice of monthMetrics.categorySlices) {
+      mergedCatTotals.set(slice.categoryId, slice.amountPaise);
+    }
+    for (const [catId, amountPaise] of groupContrib.monthCategoryExpenseTotals.entries()) {
+      mergedCatTotals.set(
+        catId,
+        (mergedCatTotals.get(catId) ?? 0) + amountPaise,
+      );
+    }
+
+    const categorySlices = buildCategorySlicesFromTotals({
+      totalsByCategory: mergedCatTotals,
+      categoriesById,
+      totalExpensePaise,
+    });
+    const sixMonthTrend = buildTrendSeries(trendMonths, mergedMonthlyTotals);
 
     const activeGroups = allGroups.filter((g) => g.group.status === "active");
     let youAreOwedGroupsPaise = 0;
@@ -165,13 +245,13 @@ export const reportService = {
       month,
       monthSummary: {
         month,
-        incomePaise: monthMetrics.totalIncomePaise,
-        expensePaise: monthMetrics.totalExpensePaise,
-        netPaise: monthMetrics.netPaise,
+        incomePaise: totalIncomePaise,
+        expensePaise: totalExpensePaise,
+        netPaise: totalIncomePaise - totalExpensePaise,
       },
       youAreOwedGroupsPaise,
       youOweGroupsPaise,
-      categorySlices: monthMetrics.categorySlices,
+      categorySlices,
       sixMonthTrend,
       recentTransactions: recentTxDocs.map((tx) =>
         toPersonalTransactionDto(
@@ -179,6 +259,14 @@ export const reportService = {
           categoriesById.get(tx.categoryId.toHexString()) ?? null,
         ),
       ),
+      recentGroupActivities: recentGroupActivityDocs.map((doc) => {
+        const dto = toGroupActivityDto(doc);
+        const groupName = groupNameById.get(dto.groupId);
+        if (groupName && (!dto.metadata || !dto.metadata.groupName)) {
+          dto.metadata = { ...(dto.metadata ?? {}), groupName };
+        }
+        return dto;
+      }),
       topGroups: activeGroups.slice(0, 3),
       isCompletelyEmpty: totalPersonalCount === 0 && allGroups.length === 0,
     };
@@ -318,11 +406,13 @@ export const reportService = {
         b.expenseDate.localeCompare(a.expenseDate) ||
         b._id.toHexString().localeCompare(a._id.toHexString()),
     );
-    const sortedSettlements = [...bundle.settlements].sort(
-      (a, b) =>
-        b.settledOn.localeCompare(a.settledOn) ||
-        b._id.toHexString().localeCompare(a._id.toHexString()),
-    );
+    const sortedSettlements = bundle.settlements
+      .filter(isSettlementCompleted)
+      .sort(
+        (a, b) =>
+          b.settledOn.localeCompare(a.settledOn) ||
+          b._id.toHexString().localeCompare(a._id.toHexString()),
+      );
 
     const categoriesById = await categoryRepository.findByIds(
       sortedExpenses.map((e) => e.categoryId),

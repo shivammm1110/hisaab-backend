@@ -86,6 +86,23 @@ export const groupMemberRepository = {
     );
   },
 
+  async findMemberById(
+    groupId: ObjectId,
+    memberId: ObjectId,
+    session?: ClientSession,
+  ): Promise<GroupMemberDoc | null> {
+    const { groupMembers } = await getCollections();
+    return groupMembers.findOne({ _id: memberId, groupId }, { session });
+  },
+
+  async listActiveMembershipsForUser(
+    userId: ObjectId,
+    session?: ClientSession,
+  ): Promise<GroupMemberDoc[]> {
+    const { groupMembers } = await getCollections();
+    return groupMembers.find({ userId, status: "active" }, { session }).toArray();
+  },
+
   async insertManyMembers(
     docs: Array<Omit<GroupMemberDoc, "_id">>,
     session: ClientSession,

@@ -218,6 +218,7 @@ export interface GroupActivityDto {
   entityType: string;
   entityId: string;
   summary: string;
+  metadata: Record<string, unknown> | null;
   createdAt: string;
 }
 
@@ -281,6 +282,7 @@ export function toGroupActivityDto(doc: GroupActivityDoc): GroupActivityDto {
     entityType: doc.entityType,
     entityId: doc.entityId.toHexString(),
     summary: doc.summary,
+    metadata: doc.metadata ?? null,
     createdAt: doc.createdAt.toISOString(),
   };
 }

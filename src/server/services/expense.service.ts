@@ -291,6 +291,20 @@ export const expenseService = {
                 entityType: "expense",
                 entityId: created._id,
                 summary: `${access.member.displayNameSnapshot} added ${input.title} · ${formatInr(input.totalPaise)}`,
+                metadata: {
+                  type: "expense",
+                  status: "completed",
+                  title: input.title,
+                  amountPaise: input.totalPaise,
+                  groupId: access.group._id.toHexString(),
+                  groupName: access.group.name,
+                  payerNames: activeMembers
+                    .filter((m) =>
+                      validatedPayers.some((p) => p.memberId.equals(m._id)),
+                    )
+                    .map((m) => m.displayNameSnapshot),
+                  expenseDate: input.expenseDate,
+                },
                 createdAt: now,
               },
               session,
@@ -572,6 +586,14 @@ export const expenseService = {
             entityType: "expense",
             entityId: existing._id,
             summary: `${access.member.displayNameSnapshot} deleted ${existing.title} · ${formatInr(existing.totalPaise)}`,
+            metadata: {
+              type: "expense",
+              status: "deleted",
+              title: existing.title,
+              amountPaise: existing.totalPaise,
+              groupId: access.group._id.toHexString(),
+              groupName: access.group.name,
+            },
             createdAt: now,
           },
           session,

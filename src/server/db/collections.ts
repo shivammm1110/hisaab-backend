@@ -176,6 +176,8 @@ export interface ExpenseDoc {
   deletedAt?: Date | null;
 }
 
+export type SettlementStatus = "pending" | "completed" | "rejected";
+
 export interface SettlementDoc {
   _id: ObjectId;
   groupId: ObjectId;
@@ -184,6 +186,10 @@ export interface SettlementDoc {
   amountPaise: number;
   note: string;
   settledOn: string;
+  status?: SettlementStatus;
+  requestedByMemberId?: ObjectId;
+  respondedByMemberId?: ObjectId | null;
+  respondedAt?: Date | null;
   createdById: ObjectId;
   idempotencyKey: string;
   createdAt: Date;
@@ -199,6 +205,7 @@ export interface NotificationDoc {
   groupId?: ObjectId | null;
   entityType?: string | null;
   entityId?: ObjectId | null;
+  metadata?: Record<string, unknown> | null;
   readAt?: Date | null;
   createdAt: Date;
 }
