@@ -1,3 +1,4 @@
+import { APIError } from "better-auth";
 import { toNodeHandler } from "better-auth/node";
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { z } from "zod";
@@ -31,15 +32,16 @@ const identifierSignInSchema = z
   .strict();
 
 async function readExpressJsonBody(req: ExpressRequest): Promise<unknown> {
+  let raw: string;
   if (Buffer.isBuffer(req.body)) {
-    const text = req.body.toString("utf8");
-    return JSON.parse(text);
+    raw = req.body.toString("utf8");
+  } else {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    raw = Buffer.concat(chunks).toString("utf8");
   }
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  const raw = Buffer.concat(chunks).toString("utf8");
   if (!raw.trim()) {
     throw AppError.badRequest("Request body must be valid JSON.");
   }
@@ -62,7 +64,9 @@ export async function authExpressHandler(
     const metaReq = toWebRequest(req, { includeBody: false });
     assertCsrfOrigin(metaReq);
 
-    const pathname = new URL(metaReq.url).pathname;
+    const rawPath = new URL(metaReq.url).pathname;
+    const pathname =
+      rawPath.length > 1 ? rawPath.replace(/\/+$/, "") : rawPath;
     if (RATE_LIMITED_AUTH_PATHS.has(pathname)) {
       const ip = getClientIp(metaReq);
       enforceRateLimit(`auth:${ip}:${pathname}`, 60, 60_000);
@@ -103,9 +107,17 @@ export async function authExpressHandler(
             { field: "identifier" },
           );
         }
+        const rawDigits = rawId.replace(/\D/g, "");
+        const candidatePhones = Array.from(
+          new Set([
+            normalizedPhone,
+            rawId,
+            ...(rawDigits.length === 10 ? [rawDigits] : []),
+          ]),
+        );
         const phoneUser = await users.findOne(
           {
-            phone: normalizedPhone,
+            phone: { $in: candidatePhones },
             $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }],
           },
           { projection: { email: 1 } },
@@ -166,6 +178,19 @@ export async function authExpressHandler(
   } catch (err) {
     if (err instanceof AppError) {
       await sendWebResponse(res, fail(err));
+      return;
+    }
+    if (err instanceof APIError) {
+      await sendWebResponse(
+        res,
+        Response.json(
+          {
+            code: err.body?.code ?? "AUTH_ERROR",
+            message: err.message || "Authentication failed.",
+          },
+          { status: err.statusCode },
+        ),
+      );
       return;
     }
     await sendWebResponse(

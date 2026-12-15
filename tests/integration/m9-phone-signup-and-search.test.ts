@@ -122,6 +122,19 @@ describe("Phone signup, phone user search & direct registered member addition", 
     });
     expect(emailLoginRes.status).toBe(200);
 
+    // Trailing slash on /api/auth/sign-in/identifier/ and formatted phone also succeed
+    const trailingSlashLoginRes = await apiReq(
+      "/api/auth/sign-in/identifier/",
+      "POST",
+      {
+        body: {
+          identifier: "+91 98765 43210",
+          password: "HisaabStrong#2026",
+        },
+      },
+    );
+    expect(trailingSlashLoginRes.status).toBe(200);
+
     // Wrong password for phone login rejected with 401
     const wrongPwPhone = await apiReq("/api/auth/sign-in/identifier", "POST", {
       body: {
