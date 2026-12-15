@@ -21,6 +21,7 @@ import {
   groupRepository,
   GroupSyncRawBundle,
 } from "@/server/repositories/group.repository";
+import { settlementRepository } from "@/server/repositories/settlement.repository";
 import { userRepository } from "@/server/repositories/user.repository";
 import {
   GroupExpenseDto,
@@ -497,6 +498,7 @@ export const groupService = {
         throw AppError.forbidden("Only the group owner can delete this group.");
       }
 
+      const now = new Date();
       const deleted = await groupRepository.softDelete(
         access.group._id,
         session,
@@ -504,6 +506,25 @@ export const groupService = {
       if (!deleted) {
         throw AppError.notFound("Group not found.");
       }
+
+      await Promise.all([
+        settlementRepository.rejectPending(
+          {
+            groupId: access.group._id,
+            respondedByMemberId: access.member._id,
+            now,
+          },
+          session,
+        ),
+        groupActivityRepository.markSettlementRequestNotificationsResponded(
+          {
+            groupId: access.group._id,
+            nextStatus: "rejected",
+            now,
+          },
+          session,
+        ),
+      ]);
 
       return { deleted: true, id: deleted._id.toHexString() };
     });
@@ -833,7 +854,10 @@ export const groupService = {
         balances,
         target._id.toHexString(),
       );
-      if (targetNetPaise !== 0) {
+      // Owners have authority to remove any non-owner member (including admins
+      // or members with unsettled balances); admins remain restricted to zero-balance
+      // regular members so ledger accountability stays intact for delegated admins.
+      if (access.member.role !== "owner" && targetNetPaise !== 0) {
         throw AppError.memberHasBalance(
           `${target.displayNameSnapshot} has an unsettled balance of ${formatInr(targetNetPaise)}. Settle to ₹0.00 before removing.`,
         );
@@ -848,8 +872,31 @@ export const groupService = {
         session,
       );
 
+      const rejectedSettlementIds = await settlementRepository.rejectPending(
+        {
+          groupId: access.group._id,
+          memberId: target._id,
+          respondedByMemberId: access.member._id,
+          now,
+        },
+        session,
+      );
+
+      const activitySummary =
+        targetNetPaise === 0
+          ? `${access.member.displayNameSnapshot} removed ${target.displayNameSnapshot}`
+          : `${access.member.displayNameSnapshot} removed ${target.displayNameSnapshot} (unsettled balance ${formatInr(targetNetPaise)})`;
+
       await Promise.all([
         groupRepository.touchUpdatedAt(access.group._id, now, session),
+        groupActivityRepository.markSettlementRequestNotificationsResponded(
+          {
+            settlementIds: rejectedSettlementIds,
+            nextStatus: "rejected",
+            now,
+          },
+          session,
+        ),
         groupActivityRepository.append(
           {
             groupId: access.group._id,
@@ -857,7 +904,7 @@ export const groupService = {
             action: "member_removed",
             entityType: "member",
             entityId: target._id,
-            summary: `${access.member.displayNameSnapshot} removed ${target.displayNameSnapshot}`,
+            summary: activitySummary,
             createdAt: now,
           },
           session,

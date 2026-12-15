@@ -268,4 +268,49 @@ export const settlementRepository = {
       { returnDocument: "after", session },
     );
   },
+
+  async rejectPending(
+    options: {
+      groupId: ObjectId;
+      memberId?: ObjectId;
+      respondedByMemberId: ObjectId;
+      now: Date;
+    },
+    session: ClientSession,
+  ): Promise<ObjectId[]> {
+    const { settlements } = await getCollections();
+    const andConditions: Filter<SettlementDoc>[] = [
+      { groupId: options.groupId },
+      { status: "pending" },
+      { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
+    ];
+    if (options.memberId) {
+      andConditions.push({
+        $or: [
+          { fromMemberId: options.memberId },
+          { toMemberId: options.memberId },
+        ],
+      });
+    }
+
+    const matching = await settlements
+      .find({ $and: andConditions }, { projection: { _id: 1 }, session })
+      .toArray();
+    if (matching.length === 0) return [];
+
+    const ids = matching.map((doc) => doc._id);
+    await settlements.updateMany(
+      { _id: { $in: ids } },
+      {
+        $set: {
+          status: "rejected",
+          respondedByMemberId: options.respondedByMemberId,
+          respondedAt: options.now,
+          updatedAt: options.now,
+        },
+      },
+      { session },
+    );
+    return ids;
+  },
 };

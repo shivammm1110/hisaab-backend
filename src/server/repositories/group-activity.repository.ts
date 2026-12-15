@@ -121,18 +121,31 @@ export const groupActivityRepository = {
 
   async markSettlementRequestNotificationsResponded(
     options: {
-      settlementId: ObjectId;
+      settlementId?: ObjectId;
+      settlementIds?: readonly ObjectId[];
+      groupId?: ObjectId;
       nextStatus: "completed" | "rejected";
       now: Date;
     },
     session: ClientSession,
   ): Promise<void> {
+    const filter: Filter<NotificationDoc> = {
+      type: "settlement_request",
+    };
+    if (options.settlementId) {
+      filter.entityId = options.settlementId;
+    } else if (options.settlementIds) {
+      if (options.settlementIds.length === 0) return;
+      filter.entityId = { $in: [...options.settlementIds] };
+    } else if (options.groupId) {
+      filter.groupId = options.groupId;
+    } else {
+      return;
+    }
+
     const { notifications } = await getCollections();
     await notifications.updateMany(
-      {
-        entityId: options.settlementId,
-        type: "settlement_request",
-      },
+      filter,
       {
         $set: {
           readAt: options.now,

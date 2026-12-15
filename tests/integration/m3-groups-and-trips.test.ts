@@ -430,4 +430,201 @@ describe("Module M3: Groups & Trips", () => {
       ).status,
     ).toBe(404);
   });
+
+  it("allows owner to remove any member (even admins or unsettled balances), cancels pending settlements, and deletes group with unsettled ledger", async () => {
+    const owner = await registerAndSignInUser({
+      name: "Owner User",
+      email: "owner.remove.m3@example.com",
+    });
+    const admin = await registerAndSignInUser({
+      name: "Admin User",
+      email: "admin.remove.m3@example.com",
+    });
+    const debtor = await registerAndSignInUser({
+      name: "Debtor User",
+      email: "debtor.remove.m3@example.com",
+    });
+
+    const createRes = await apiReq("/api/v1/groups", "POST", {
+      cookie: owner.cookie,
+      body: {
+        name: "Owner Authority Group",
+        type: "trip",
+        memberUserIds: [admin.userId, debtor.userId],
+      },
+    });
+    expect(createRes.status).toBe(201);
+    const detail = ((await createRes.json()) as { data: GroupDetailDto }).data;
+    const groupId = detail.group.id;
+    const ownerMember = detail.members.find((m) => m.userId === owner.userId)!;
+    const adminMember = detail.members.find((m) => m.userId === admin.userId)!;
+    const debtorMember = detail.members.find((m) => m.userId === debtor.userId)!;
+
+    // Promote admin user to admin
+    const promoRes = await apiReq(
+      `/api/v1/groups/${groupId}/members/${adminMember.id}`,
+      "PATCH",
+      { cookie: owner.cookie, body: { role: "admin" } },
+    );
+    expect(promoRes.status).toBe(200);
+
+    const catRes = await apiReq("/api/v1/categories", "GET", {
+      cookie: owner.cookie,
+    });
+    expect(catRes.status).toBe(200);
+    const categories = (
+      (await catRes.json()) as { data: Array<{ id: string; kind: string }> }
+    ).data;
+    const expenseCatId = categories.find((c) => c.kind === "expense")!.id;
+
+    // Owner pays ₹1,000 split equally between Owner & Debtor -> Debtor owes ₹500 (50000 paise)
+    const expRes = await apiReq(`/api/v1/groups/${groupId}/expenses`, "POST", {
+      cookie: owner.cookie,
+      headers: { "Idempotency-Key": "owner-auth-exp-1" },
+      body: {
+        title: "Hotel Room",
+        totalPaise: 100000,
+        splitType: "equal",
+        categoryId: expenseCatId,
+        expenseDate: "2026-12-14",
+        payers: [{ memberId: ownerMember.id, paidPaise: 100000 }],
+        splits: [
+          { memberId: ownerMember.id },
+          { memberId: debtorMember.id },
+        ],
+      },
+    });
+    expect(expRes.status).toBe(201);
+
+    // Debtor submits a pending settlement request to Owner
+    const stlRes = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
+      cookie: debtor.cookie,
+      headers: { "Idempotency-Key": "owner-auth-stl-1" },
+      body: {
+        fromMemberId: debtorMember.id,
+        toMemberId: ownerMember.id,
+        amountPaise: 50000,
+        settledOn: "2026-12-14",
+      },
+    });
+    expect(stlRes.status).toBe(201);
+    const pendingSettlement = ((await stlRes.json()) as { data: { id: string } }).data;
+
+    // Admin is STILL blocked from removing Debtor while Debtor has an unsettled balance (409)
+    const adminRemoveBlocked = await apiReq(
+      `/api/v1/groups/${groupId}/members/${debtorMember.id}`,
+      "DELETE",
+      { cookie: admin.cookie },
+    );
+    expect(adminRemoveBlocked.status).toBe(409);
+
+    // Owner CAN remove Debtor directly despite -₹500 unsettled balance and pending settlement
+    const ownerRemoveDebtor = await apiReq(
+      `/api/v1/groups/${groupId}/members/${debtorMember.id}`,
+      "DELETE",
+      { cookie: owner.cookie },
+    );
+    expect(ownerRemoveDebtor.status).toBe(200);
+
+    // Debtor loses access (404) & received member_removed notification
+    expect(
+      (await apiReq(`/api/v1/groups/${groupId}`, "GET", { cookie: debtor.cookie }))
+        .status,
+    ).toBe(404);
+    const debtorNotifDoc = await harness.db
+      .collection("notifications")
+      .findOne({ userId: new ObjectId(debtor.userId), type: "member_removed" });
+    expect(debtorNotifDoc).not.toBeNull();
+
+    // Pending settlement involving removed Debtor was cancelled/rejected & notification marked responded
+    const cancelledStlDoc = await harness.db
+      .collection("settlements")
+      .findOne({ _id: new ObjectId(pendingSettlement.id) });
+    expect(cancelledStlDoc?.status).toBe("rejected");
+    const reqNotifDoc = await harness.db
+      .collection("notifications")
+      .findOne({
+        entityId: new ObjectId(pendingSettlement.id),
+        type: "settlement_request",
+      });
+    expect(reqNotifDoc?.metadata?.status).toBe("rejected");
+
+    // Owner CAN also remove an Admin directly
+    const ownerRemoveAdmin = await apiReq(
+      `/api/v1/groups/${groupId}/members/${adminMember.id}`,
+      "DELETE",
+      { cookie: owner.cookie },
+    );
+    expect(ownerRemoveAdmin.status).toBe(200);
+    expect(
+      (await apiReq(`/api/v1/groups/${groupId}`, "GET", { cookie: admin.cookie }))
+        .status,
+    ).toBe(404);
+
+    // Create a second group with unsettled balance & pending settlement -> Owner deletes group directly
+    const g2Res = await apiReq("/api/v1/groups", "POST", {
+      cookie: owner.cookie,
+      body: {
+        name: "Temp Dinner Group",
+        type: "event",
+        memberUserIds: [admin.userId],
+      },
+    });
+    const g2 = ((await g2Res.json()) as { data: GroupDetailDto }).data;
+    const g2Owner = g2.members.find((m) => m.userId === owner.userId)!;
+    const g2Admin = g2.members.find((m) => m.userId === admin.userId)!;
+
+    const g2ExpRes = await apiReq(`/api/v1/groups/${g2.group.id}/expenses`, "POST", {
+      cookie: owner.cookie,
+      headers: { "Idempotency-Key": "g2-exp-1" },
+      body: {
+        title: "Pizza",
+        totalPaise: 60000,
+        splitType: "equal",
+        categoryId: expenseCatId,
+        expenseDate: "2026-12-14",
+        payers: [{ memberId: g2Owner.id, paidPaise: 60000 }],
+        splits: [{ memberId: g2Owner.id }, { memberId: g2Admin.id }],
+      },
+    });
+    expect(g2ExpRes.status).toBe(201);
+    const g2StlRes = await apiReq(`/api/v1/groups/${g2.group.id}/settlements`, "POST", {
+      cookie: admin.cookie,
+      headers: { "Idempotency-Key": "g2-stl-1" },
+      body: {
+        fromMemberId: g2Admin.id,
+        toMemberId: g2Owner.id,
+        amountPaise: 30000,
+        settledOn: "2026-12-14",
+      },
+    });
+    expect(g2StlRes.status).toBe(201);
+    const g2Stl = ((await g2StlRes.json()) as { data: { id: string } }).data;
+
+    // Non-owner cannot delete the group
+    expect(
+      (await apiReq(`/api/v1/groups/${g2.group.id}`, "DELETE", { cookie: admin.cookie }))
+        .status,
+    ).toBe(403);
+
+    // Owner deletes the group even with unsettled balance & pending settlement
+    const delG2 = await apiReq(`/api/v1/groups/${g2.group.id}`, "DELETE", {
+      cookie: owner.cookie,
+    });
+    expect(delG2.status).toBe(200);
+    expect(
+      (await apiReq(`/api/v1/groups/${g2.group.id}`, "GET", { cookie: owner.cookie }))
+        .status,
+    ).toBe(404);
+    expect(
+      (await apiReq(`/api/v1/groups/${g2.group.id}`, "GET", { cookie: admin.cookie }))
+        .status,
+    ).toBe(404);
+
+    const g2ReqNotif = await harness.db.collection("notifications").findOne({
+      entityId: new ObjectId(g2Stl.id),
+      type: "settlement_request",
+    });
+    expect(g2ReqNotif?.metadata?.status).toBe("rejected");
+  });
 });
