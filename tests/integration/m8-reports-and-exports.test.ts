@@ -375,7 +375,7 @@ describe("Module M8: Reports & Exports", () => {
     const stl = ((
       await (
         await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-            cookie: owner.cookie,
+            cookie: karan.cookie,
             headers: { "Idempotency-Key": "m8-g-stl" },
             body: {
               fromMemberId: karanId,
@@ -391,7 +391,7 @@ describe("Module M8: Reports & Exports", () => {
     await apiReq(
       `/api/v1/groups/${groupId}/settlements/${stl.id}/confirm`,
       "POST",
-      { cookie: karan.cookie },
+      { cookie: owner.cookie },
     );
 
     // 2. Date-filtered group report (only Dec 5..31 expense while balances stay full-group)

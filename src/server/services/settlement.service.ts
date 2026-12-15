@@ -1,6 +1,7 @@
 import { ObjectId } from "mongodb";
 import {
   computeGroupBalances,
+  getMemberNetPaise,
   orderGroupMembersDeterministic,
 } from "@/domain/balance";
 import { assertValidPaise, formatInr } from "@/domain/money";
@@ -123,13 +124,9 @@ export const settlementService = {
         session,
       );
 
-      if (
-        access.member.role === "member" &&
-        !fromMemberId.equals(access.member._id) &&
-        !toMemberId.equals(access.member._id)
-      ) {
+      if (!fromMemberId.equals(access.member._id)) {
         throw AppError.forbidden(
-          "Members can only record settlements involving themselves.",
+          "Only the member paying can send a settlement request from their own account.",
         );
       }
 
@@ -170,12 +167,18 @@ export const settlementService = {
               { field: "toMemberId" },
             );
           }
-          if (!fromMember.userId) {
-            throw AppError.validation(
-              "The payer must join with a registered account before requesting settlement confirmation.",
-              { field: "fromMemberId" },
+          if (!fromMember._id.equals(access.member._id)) {
+            throw AppError.forbidden(
+              "Only the member paying can send a settlement request from their own account.",
             );
           }
+          if (!toMember.userId) {
+            throw AppError.validation(
+              "The recipient must join with a registered account before receiving settlement requests.",
+              { field: "toMemberId" },
+            );
+          }
+          const targetRecipientUserId = toMember.userId;
 
           const existingPending =
             await settlementRepository.findPendingBetweenMembers(
@@ -187,6 +190,67 @@ export const settlementService = {
           if (existingPending) {
             throw AppError.conflict(
               "A pending settlement request already exists between these members. Wait for confirmation or reject the existing request first.",
+            );
+          }
+
+          const ledgerBundle = await groupRepository.findGroupLedgerBundle(
+            access.group._id,
+            session,
+          );
+          const liveBalances = computeGroupBalances({
+            members: ledgerBundle.members,
+            expenses: ledgerBundle.expenses,
+            settlements: ledgerBundle.settlements,
+          });
+          const fromNet = getMemberNetPaise(
+            liveBalances,
+            fromMember._id.toHexString(),
+          );
+          const toNet = getMemberNetPaise(
+            liveBalances,
+            toMember._id.toHexString(),
+          );
+          const fromOwedPaise = fromNet < 0 ? -fromNet : 0;
+          const toOwedPaise = toNet > 0 ? toNet : 0;
+
+          if (fromOwedPaise <= 0) {
+            throw AppError.validation(
+              "You do not have an outstanding balance to settle in this group.",
+              { field: "amountPaise" },
+            );
+          }
+          if (toOwedPaise <= 0) {
+            throw AppError.validation(
+              `${toMember.displayNameSnapshot} is not owed any balance in this group.`,
+              { field: "toMemberId" },
+            );
+          }
+
+          let pendingOutgoingFromSender = 0;
+          let pendingIncomingToRecipient = 0;
+          for (const st of ledgerBundle.settlements) {
+            if (st.deletedAt || st.status !== "pending") continue;
+            if (st.fromMemberId.equals(fromMember._id)) {
+              pendingOutgoingFromSender += st.amountPaise;
+            }
+            if (st.toMemberId.equals(toMember._id)) {
+              pendingIncomingToRecipient += st.amountPaise;
+            }
+          }
+
+          const remainingCapacity = Math.max(
+            0,
+            Math.min(
+              fromOwedPaise - pendingOutgoingFromSender,
+              toOwedPaise - pendingIncomingToRecipient,
+            ),
+          );
+          if (input.amountPaise > remainingCapacity) {
+            throw AppError.validation(
+              remainingCapacity > 0
+                ? `Settlement amount exceeds your remaining outstanding balance (${formatInr(remainingCapacity)}).`
+                : "Your full outstanding balance is already committed to pending settlement requests.",
+              { field: "amountPaise" },
             );
           }
 
@@ -208,6 +272,8 @@ export const settlementService = {
               groupId: access.group._id,
               fromMemberId: fromMember._id,
               toMemberId: toMember._id,
+              fromUserId: actor.userId,
+              toUserId: targetRecipientUserId,
               amountPaise: input.amountPaise,
               note: normalizedNote,
               settledOn: input.settledOn,
@@ -218,6 +284,7 @@ export const settlementService = {
               createdById: access.member._id,
               idempotencyKey,
               createdAt: now,
+              updatedAt: now,
               deletedAt: null,
             },
             session,
@@ -233,9 +300,11 @@ export const settlementService = {
             requestedByMemberId: access.member._id.toHexString(),
             requestedByName: access.member.displayNameSnapshot,
             fromMemberId: fromMember._id.toHexString(),
+            fromUserId: actor.userId.toHexString(),
             fromName: fromMember.displayNameSnapshot,
             payerName: fromMember.displayNameSnapshot,
             toMemberId: toMember._id.toHexString(),
+            toUserId: targetRecipientUserId.toHexString(),
             toName: toMember.displayNameSnapshot,
             receiverName: toMember.displayNameSnapshot,
             settledOn: input.settledOn,
@@ -256,18 +325,18 @@ export const settlementService = {
             createdAt: Date;
           }> = [];
 
-          // Notify Person A (the payer who owes money) so they can confirm or reject.
-          if (!fromMember.userId.equals(actor.userId)) {
+          // Notify User B (the designated recipient) to verify payment receipt.
+          if (!targetRecipientUserId.equals(actor.userId)) {
             const relatedPart =
               relatedExpenses.length > 0
                 ? ` · Expenses: ${relatedExpenses.slice(0, 2).join(", ")}`
                 : "";
             const notePart = normalizedNote ? ` · Note: ${normalizedNote}` : "";
             notifications.push({
-              userId: fromMember.userId,
+              userId: targetRecipientUserId,
               type: "settlement_request",
               title: `Settlement request in ${access.group.name}`,
-              body: `Requested by ${access.member.displayNameSnapshot} · Payer: ${fromMember.displayNameSnapshot} owes ${formatInr(input.amountPaise)} to ${toMember.displayNameSnapshot} · Group: ${access.group.name}${relatedPart}${notePart}`,
+              body: `${fromMember.displayNameSnapshot} has sent you a settlement request of ${formatInr(input.amountPaise)} in ${access.group.name}. Please verify whether you have received the payment.${relatedPart}${notePart}`,
               groupId: access.group._id,
               entityType: "settlement",
               entityId: created._id,
@@ -286,7 +355,7 @@ export const settlementService = {
                 action: "settlement_requested",
                 entityType: "settlement",
                 entityId: created._id,
-                summary: `${access.member.displayNameSnapshot} requested ${formatInr(input.amountPaise)} (${fromMember.displayNameSnapshot} → ${toMember.displayNameSnapshot})`,
+                summary: `${fromMember.displayNameSnapshot} sent settlement request of ${formatInr(input.amountPaise)} to ${toMember.displayNameSnapshot}`,
                 metadata: settlementMeta,
                 createdAt: now,
               },
@@ -312,12 +381,16 @@ export const settlementService = {
     };
   },
 
-  async confirmSettlement(
-    actor: AuthenticatedActor,
-    rawGroupId: string,
-    rawSettlementId: string,
-  ): Promise<GroupSettlementDto> {
+  async _respondToSettlement(params: {
+    actor: AuthenticatedActor;
+    rawGroupId: string;
+    rawSettlementId: string;
+    nextStatus: "completed" | "rejected";
+    note?: string;
+  }): Promise<GroupSettlementDto> {
+    const { actor, rawGroupId, rawSettlementId, nextStatus, note } = params;
     const settlementId = parseObjectId(rawSettlementId, "settlementId");
+    const isConfirm = nextStatus === "completed";
 
     return withFinancialTransaction(async (session) => {
       const access = await groupService.requireActiveAccess(
@@ -354,19 +427,39 @@ export const settlementService = {
         ),
       ]);
 
-      if (!fromMember?.userId || !fromMember.userId.equals(actor.userId)) {
+      const senderUserId = existing.fromUserId ?? fromMember?.userId ?? null;
+      const isSenderOrRequester =
+        (senderUserId != null && senderUserId.equals(actor.userId)) ||
+        existing.fromMemberId.equals(access.member._id) ||
+        existing.createdById.equals(access.member._id) ||
+        (existing.requestedByMemberId != null &&
+          existing.requestedByMemberId.equals(access.member._id));
+      if (isSenderOrRequester) {
         throw AppError.forbidden(
-          "Only the payer responsible for paying can confirm this settlement.",
+          "You cannot confirm or reject your own settlement request.",
+        );
+      }
+
+      const recipientUserId = existing.toUserId ?? toMember?.userId ?? null;
+      if (!recipientUserId || !recipientUserId.equals(actor.userId)) {
+        throw AppError.forbidden(
+          "Only the designated recipient can confirm or reject this settlement request.",
         );
       }
 
       const currentStatus = existing.status ?? "completed";
       if (currentStatus === "completed") {
-        throw AppError.conflict("This settlement has already been confirmed.");
+        throw AppError.conflict(
+          isConfirm
+            ? "This settlement has already been confirmed."
+            : "Completed settlements cannot be rejected.",
+        );
       }
       if (currentStatus === "rejected") {
         throw AppError.validation(
-          "Rejected settlement requests cannot be confirmed.",
+          isConfirm
+            ? "Rejected settlement requests cannot be confirmed."
+            : "This settlement request was already rejected.",
         );
       }
 
@@ -375,7 +468,7 @@ export const settlementService = {
         {
           groupId: access.group._id,
           settlementId: existing._id,
-          nextStatus: "completed",
+          nextStatus,
           respondedByMemberId: access.member._id,
           now,
         },
@@ -388,48 +481,64 @@ export const settlementService = {
       }
 
       const toName = toMember?.displayNameSnapshot ?? "Member";
-      const fromName = fromMember.displayNameSnapshot;
+      const fromName = fromMember?.displayNameSnapshot ?? "Member";
+      const rejectionNote = note?.trim() ?? "";
       const metadata: Record<string, unknown> = {
         settlementId: updated._id.toHexString(),
         groupId: access.group._id.toHexString(),
         groupName: access.group.name,
         type: "settlement",
-        status: "completed",
+        status: nextStatus,
         amountPaise: updated.amountPaise,
         requestedByMemberId: (
           updated.requestedByMemberId ?? updated.createdById
         ).toHexString(),
-        requestedByName: requestedByMember?.displayNameSnapshot ?? toName,
+        requestedByName: requestedByMember?.displayNameSnapshot ?? fromName,
         fromMemberId: updated.fromMemberId.toHexString(),
+        fromUserId: senderUserId ? senderUserId.toHexString() : null,
         fromName,
         payerName: fromName,
         toMemberId: updated.toMemberId.toHexString(),
+        toUserId: recipientUserId.toHexString(),
         toName,
         receiverName: toName,
         respondedByMemberId: access.member._id.toHexString(),
         respondedByName: access.member.displayNameSnapshot,
         settledOn: updated.settledOn,
-        note: updated.note,
+        note: !isConfirm && rejectionNote ? rejectionNote : updated.note,
       };
 
-      const recipientIds = new Map<string, ObjectId>();
-      for (const m of [toMember, requestedByMember]) {
-        if (m?.userId && !m.userId.equals(actor.userId)) {
-          recipientIds.set(m.userId.toHexString(), m.userId);
-        }
+      const notifications: Array<{
+        userId: ObjectId;
+        type: string;
+        title: string;
+        body: string;
+        groupId: ObjectId;
+        entityType: string;
+        entityId: ObjectId;
+        metadata: Record<string, unknown>;
+        readAt: null;
+        createdAt: Date;
+      }> = [];
+
+      if (senderUserId && !senderUserId.equals(actor.userId)) {
+        notifications.push({
+          userId: senderUserId,
+          type: isConfirm ? "settlement_confirmed" : "settlement_rejected",
+          title: isConfirm
+            ? `Settlement confirmed in ${access.group.name}`
+            : `Settlement rejected in ${access.group.name}`,
+          body: isConfirm
+            ? `${toName} confirmed your settlement request of ${formatInr(updated.amountPaise)} in ${access.group.name}.`
+            : `${toName} rejected your settlement request of ${formatInr(updated.amountPaise)} in ${access.group.name}.${rejectionNote ? ` Note: ${rejectionNote}` : ""}`,
+          groupId: access.group._id,
+          entityType: "settlement",
+          entityId: updated._id,
+          metadata,
+          readAt: null,
+          createdAt: now,
+        });
       }
-      const notifications = Array.from(recipientIds.values()).map((userId) => ({
-        userId,
-        type: "settlement_confirmed",
-        title: `Settlement confirmed in ${access.group.name}`,
-        body: `${fromName} confirmed paying ${formatInr(updated.amountPaise)} to ${toName}`,
-        groupId: access.group._id,
-        entityType: "settlement",
-        entityId: updated._id,
-        metadata,
-        readAt: null,
-        createdAt: now,
-      }));
 
       await Promise.all([
         groupRepository.touchUpdatedAt(access.group._id, now, session),
@@ -437,17 +546,19 @@ export const settlementService = {
           {
             groupId: access.group._id,
             actorMemberId: access.member._id,
-            action: "settlement_confirmed",
+            action: isConfirm ? "settlement_confirmed" : "settlement_rejected",
             entityType: "settlement",
             entityId: updated._id,
-            summary: `${fromName} paid ${formatInr(updated.amountPaise)} to ${toName} (Completed)`,
+            summary: isConfirm
+              ? `${fromName} paid ${formatInr(updated.amountPaise)} to ${toName} (Confirmed)`
+              : `${toName} rejected ${fromName}'s ${formatInr(updated.amountPaise)} settlement request`,
             metadata,
             createdAt: now,
           },
           session,
         ),
         groupActivityRepository.markSettlementRequestNotificationsResponded(
-          { settlementId: updated._id, nextStatus: "completed", now },
+          { settlementId: updated._id, nextStatus, now },
           session,
         ),
         groupActivityRepository.enqueueManyNotifications(notifications, session),
@@ -457,152 +568,31 @@ export const settlementService = {
     });
   },
 
+  async confirmSettlement(
+    actor: AuthenticatedActor,
+    rawGroupId: string,
+    rawSettlementId: string,
+  ): Promise<GroupSettlementDto> {
+    return this._respondToSettlement({
+      actor,
+      rawGroupId,
+      rawSettlementId,
+      nextStatus: "completed",
+    });
+  },
+
   async rejectSettlement(
     actor: AuthenticatedActor,
     rawGroupId: string,
     rawSettlementId: string,
     note?: string,
   ): Promise<GroupSettlementDto> {
-    const settlementId = parseObjectId(rawSettlementId, "settlementId");
-
-    return withFinancialTransaction(async (session) => {
-      const access = await groupService.requireActiveAccess(
-        rawGroupId,
-        actor.userId,
-        { requireNotArchived: true },
-        session,
-      );
-
-      const existing = await settlementRepository.findActiveById(
-        access.group._id,
-        settlementId,
-        session,
-      );
-      if (!existing) {
-        throw AppError.notFound("Settlement request not found.");
-      }
-
-      const [fromMember, toMember, requestedByMember] = await Promise.all([
-        groupMemberRepository.findMemberById(
-          access.group._id,
-          existing.fromMemberId,
-          session,
-        ),
-        groupMemberRepository.findMemberById(
-          access.group._id,
-          existing.toMemberId,
-          session,
-        ),
-        groupMemberRepository.findMemberById(
-          access.group._id,
-          existing.requestedByMemberId ?? existing.createdById,
-          session,
-        ),
-      ]);
-
-      if (!fromMember?.userId || !fromMember.userId.equals(actor.userId)) {
-        throw AppError.forbidden(
-          "Only the payer responsible for paying can reject this settlement.",
-        );
-      }
-
-      const currentStatus = existing.status ?? "completed";
-      if (currentStatus === "completed") {
-        throw AppError.conflict(
-          "Completed settlements cannot be rejected.",
-        );
-      }
-      if (currentStatus === "rejected") {
-        throw AppError.validation(
-          "This settlement request was already rejected.",
-        );
-      }
-
-      const now = new Date();
-      const updated = await settlementRepository.transitionPendingStatus(
-        {
-          groupId: access.group._id,
-          settlementId: existing._id,
-          nextStatus: "rejected",
-          respondedByMemberId: access.member._id,
-          now,
-        },
-        session,
-      );
-      if (!updated) {
-        throw AppError.conflict(
-          "This settlement request has already been processed.",
-        );
-      }
-
-      const toName = toMember?.displayNameSnapshot ?? "Member";
-      const fromName = fromMember.displayNameSnapshot;
-      const rejectionNote = note?.trim() ?? "";
-      const metadata: Record<string, unknown> = {
-        settlementId: updated._id.toHexString(),
-        groupId: access.group._id.toHexString(),
-        groupName: access.group.name,
-        type: "settlement",
-        status: "rejected",
-        amountPaise: updated.amountPaise,
-        requestedByMemberId: (
-          updated.requestedByMemberId ?? updated.createdById
-        ).toHexString(),
-        requestedByName: requestedByMember?.displayNameSnapshot ?? toName,
-        fromMemberId: updated.fromMemberId.toHexString(),
-        fromName,
-        payerName: fromName,
-        toMemberId: updated.toMemberId.toHexString(),
-        toName,
-        receiverName: toName,
-        respondedByMemberId: access.member._id.toHexString(),
-        respondedByName: access.member.displayNameSnapshot,
-        settledOn: updated.settledOn,
-        note: rejectionNote || updated.note,
-      };
-
-      const recipientIds = new Map<string, ObjectId>();
-      for (const m of [toMember, requestedByMember]) {
-        if (m?.userId && !m.userId.equals(actor.userId)) {
-          recipientIds.set(m.userId.toHexString(), m.userId);
-        }
-      }
-      const notifications = Array.from(recipientIds.values()).map((userId) => ({
-        userId,
-        type: "settlement_rejected",
-        title: `Settlement rejected in ${access.group.name}`,
-        body: `${fromName} rejected the ${formatInr(updated.amountPaise)} settlement request (${toName})`,
-        groupId: access.group._id,
-        entityType: "settlement",
-        entityId: updated._id,
-        metadata,
-        readAt: null,
-        createdAt: now,
-      }));
-
-      await Promise.all([
-        groupRepository.touchUpdatedAt(access.group._id, now, session),
-        groupActivityRepository.append(
-          {
-            groupId: access.group._id,
-            actorMemberId: access.member._id,
-            action: "settlement_rejected",
-            entityType: "settlement",
-            entityId: updated._id,
-            summary: `${fromName} rejected ${formatInr(updated.amountPaise)} settlement request to ${toName}`,
-            metadata,
-            createdAt: now,
-          },
-          session,
-        ),
-        groupActivityRepository.markSettlementRequestNotificationsResponded(
-          { settlementId: updated._id, nextStatus: "rejected", now },
-          session,
-        ),
-        groupActivityRepository.enqueueManyNotifications(notifications, session),
-      ]);
-
-      return toGroupSettlementDto(updated);
+    return this._respondToSettlement({
+      actor,
+      rawGroupId,
+      rawSettlementId,
+      nextStatus: "rejected",
+      note,
     });
   },
 

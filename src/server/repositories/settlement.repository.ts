@@ -242,6 +242,7 @@ export const settlementRepository = {
           status: options.nextStatus,
           respondedByMemberId: options.respondedByMemberId,
           respondedAt: options.now,
+          updatedAt: options.now,
         },
       },
       { returnDocument: "after", session },

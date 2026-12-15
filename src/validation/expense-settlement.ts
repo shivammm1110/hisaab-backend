@@ -277,6 +277,8 @@ export interface GroupSettlementDto {
   groupId: string;
   fromMemberId: string;
   toMemberId: string;
+  fromUserId: string | null;
+  toUserId: string | null;
   amountPaise: number;
   note: string;
   settledOn: string;
@@ -286,6 +288,7 @@ export interface GroupSettlementDto {
   respondedAt: string | null;
   createdById: string;
   createdAt: string;
+  updatedAt: string;
   deletedAt: string | null;
 }
 
@@ -345,11 +348,14 @@ export function toGroupExpenseDto(
 }
 
 export function toGroupSettlementDto(doc: SettlementDoc): GroupSettlementDto {
+  const updatedAt = doc.updatedAt ?? doc.respondedAt ?? doc.createdAt;
   return {
     id: doc._id.toHexString(),
     groupId: doc.groupId.toHexString(),
     fromMemberId: doc.fromMemberId.toHexString(),
     toMemberId: doc.toMemberId.toHexString(),
+    fromUserId: doc.fromUserId ? doc.fromUserId.toHexString() : null,
+    toUserId: doc.toUserId ? doc.toUserId.toHexString() : null,
     amountPaise: doc.amountPaise,
     note: doc.note,
     settledOn: doc.settledOn,
@@ -361,6 +367,7 @@ export function toGroupSettlementDto(doc: SettlementDoc): GroupSettlementDto {
     respondedAt: doc.respondedAt ? doc.respondedAt.toISOString() : null,
     createdById: doc.createdById.toHexString(),
     createdAt: doc.createdAt.toISOString(),
+    updatedAt: updatedAt.toISOString(),
     deletedAt: doc.deletedAt ? doc.deletedAt.toISOString() : null,
   };
 }

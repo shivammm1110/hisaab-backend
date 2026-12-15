@@ -480,7 +480,7 @@ describe("Module M5: Splitting & Settlements", () => {
       { fromMemberId: bobIdHex, toMemberId: aliceIdHex, amountPaise: 30000 },
     ]);
 
-    // 4. Member permission on settlement: Bob CANNOT record a settlement between Owner and Alice (403)
+    // 4. Member permission on settlement: Bob CANNOT record a settlement from Alice to Owner (403)
     expect(
       (
         await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
@@ -496,7 +496,7 @@ describe("Module M5: Splitting & Settlements", () => {
       ).status,
     ).toBe(403);
 
-    // 5. Initiate settlement 1 (Bob -> Owner ₹400) + verify idempotent replay + starts pending
+    // 5. Bob (payer) initiates settlement 1 (Bob -> Owner ₹400) + verify idempotent replay + starts pending
     const stl1Body = {
       fromMemberId: bobIdHex,
       toMemberId: ownerMemberId,
@@ -505,7 +505,7 @@ describe("Module M5: Splitting & Settlements", () => {
       note: "UPI ref 101",
     };
     const stl1Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-        cookie: owner.cookie,
+        cookie: bob.cookie,
         headers: { "Idempotency-Key": "stl-key-1" },
         body: stl1Body,
       });
@@ -514,7 +514,7 @@ describe("Module M5: Splitting & Settlements", () => {
     expect(stl1.status).toBe("pending");
 
     const stl1Replay = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-        cookie: owner.cookie,
+        cookie: bob.cookie,
         headers: { "Idempotency-Key": "stl-key-1" },
         body: stl1Body,
       });
@@ -525,15 +525,15 @@ describe("Module M5: Splitting & Settlements", () => {
 
     // Duplicate pending settlement request for same (Bob -> Owner) is blocked (409)
     const dupPendingRes = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-      cookie: owner.cookie,
+      cookie: bob.cookie,
       headers: { "Idempotency-Key": "stl-dup-pending" },
       body: stl1Body,
     });
     expect(dupPendingRes.status).toBe(409);
 
-    // Initiate settlement 2 (Bob -> Alice ₹300)
+    // Bob (payer) initiates settlement 2 (Bob -> Alice ₹300)
     const stl2Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-        cookie: alice.cookie,
+        cookie: bob.cookie,
         headers: { "Idempotency-Key": "stl-key-2" },
         body: {
           fromMemberId: bobIdHex,
@@ -547,7 +547,7 @@ describe("Module M5: Splitting & Settlements", () => {
     const stl2 = ((await stl2Res.json()) as { data: GroupSettlementDto }).data;
     expect(stl2.status).toBe("pending");
 
-    // Pending settlements MUST NOT update balances until confirmed by Bob (payer)
+    // Pending settlements MUST NOT update balances until confirmed by designated recipient
     const balStillPending = ((
       await (
         await apiReq(`/api/v1/groups/${groupId}/balances`, "GET", {
@@ -557,22 +557,31 @@ describe("Module M5: Splitting & Settlements", () => {
     ) as { data: GroupBalancesWithPlanDto }).data;
     expect(balStillPending.outstandingPaise).toBe(70000);
 
-    // Owner/Alice (non-payer) CANNOT confirm Bob's settlement (403)
+    // Sender (Bob) CANNOT confirm his own settlement request, and Alice cannot confirm Owner's request (403)
     expect(
       (
         await apiReq(
           `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
           "POST",
-          { cookie: owner.cookie },
+          { cookie: bob.cookie },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await apiReq(
+          `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
+          "POST",
+          { cookie: alice.cookie },
         )
       ).status,
     ).toBe(403);
 
-    // Bob confirms stl1 -> completed! Re-confirming returns 409!
+    // Owner (recipient of stl1) confirms stl1 -> completed! Re-confirming returns 409!
     const confirm1 = await apiReq(
       `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
       "POST",
-      { cookie: bob.cookie },
+      { cookie: owner.cookie },
     );
     expect(confirm1.status).toBe(200);
     expect(((await confirm1.json()) as { data: GroupSettlementDto }).data.status).toBe(
@@ -583,16 +592,16 @@ describe("Module M5: Splitting & Settlements", () => {
         await apiReq(
           `/api/v1/groups/${groupId}/settlements/${stl1.id}/confirm`,
           "POST",
-          { cookie: bob.cookie },
+          { cookie: owner.cookie },
         )
       ).status,
     ).toBe(409);
 
-    // Bob confirms stl2 -> group is now 100% settled!
+    // Alice (recipient of stl2) confirms stl2 -> group is now 100% settled!
     const confirm2 = await apiReq(
       `/api/v1/groups/${groupId}/settlements/${stl2.id}/confirm`,
       "POST",
-      { cookie: bob.cookie },
+      { cookie: alice.cookie },
     );
     expect(confirm2.status).toBe(200);
 
@@ -621,7 +630,7 @@ describe("Module M5: Splitting & Settlements", () => {
     expect(stlPage.count).toBe(2);
     expect(stlPage.totalSettledPaise).toBe(70000);
 
-    // Owner cannot delete settlement requested by Alice? Wait: Alice recorded stl2, Owner CAN delete stl2; Alice cannot delete Owner's stl1 (403)
+    // Alice (regular member) cannot delete Bob's settlement (403); Owner (group owner) can delete stl2
     expect(
       (
         await apiReq(`/api/v1/groups/${groupId}/settlements/${stl1.id}`, "DELETE", {
@@ -650,9 +659,9 @@ describe("Module M5: Splitting & Settlements", () => {
       { fromMemberId: bobIdHex, toMemberId: aliceIdHex, amountPaise: 30000 },
     ]);
 
-    // Alice requests ₹300 again; Bob rejects -> balance stays ₹300
+    // Bob requests ₹300 again; Alice (recipient) rejects -> balance stays ₹300
     const stl3Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {
-      cookie: alice.cookie,
+      cookie: bob.cookie,
       headers: { "Idempotency-Key": "stl-key-3" },
       body: {
         fromMemberId: bobIdHex,
@@ -666,7 +675,7 @@ describe("Module M5: Splitting & Settlements", () => {
     const reject3 = await apiReq(
       `/api/v1/groups/${groupId}/settlements/${stl3.id}/reject`,
       "POST",
-      { cookie: bob.cookie, body: { note: "Incorrect amount" } },
+      { cookie: alice.cookie, body: { note: "Payment not received" } },
     );
     expect(reject3.status).toBe(200);
     expect(((await reject3.json()) as { data: GroupSettlementDto }).data.status).toBe(

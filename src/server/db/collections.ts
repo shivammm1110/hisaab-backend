@@ -183,6 +183,8 @@ export interface SettlementDoc {
   groupId: ObjectId;
   fromMemberId: ObjectId;
   toMemberId: ObjectId;
+  fromUserId?: ObjectId | null;
+  toUserId?: ObjectId | null;
   amountPaise: number;
   note: string;
   settledOn: string;
@@ -193,6 +195,7 @@ export interface SettlementDoc {
   createdById: ObjectId;
   idempotencyKey: string;
   createdAt: Date;
+  updatedAt?: Date;
   deletedAt?: Date | null;
 }
 
