@@ -1,3 +1,5 @@
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { fromNodeHeaders } from "better-auth/node";
 import type {
   NextFunction,
@@ -6,6 +8,8 @@ import type {
   Response as ExpressResponse,
 } from "express";
 import type { ApiContext } from "@/server/api/response";
+
+const gzipAsync = promisify(gzip);
 
 export type WebRouteHandler<
   TParams extends Record<string, string> = Record<string, string>,
@@ -68,11 +72,32 @@ export async function sendWebResponse(
   }
 
   const bodyBytes = Buffer.from(await webRes.arrayBuffer());
-  if (bodyBytes.length > 0) {
-    res.send(bodyBytes);
-  } else {
+  if (bodyBytes.length === 0) {
     res.end();
+    return;
   }
+
+  const rawAcceptEncoding = res.req?.headers?.["accept-encoding"];
+  const acceptEncoding = Array.isArray(rawAcceptEncoding)
+    ? rawAcceptEncoding.join(",")
+    : (rawAcceptEncoding ?? "");
+  const contentType = (webRes.headers.get("content-type") ?? "").toLowerCase();
+  const canCompress =
+    bodyBytes.length >= 1024 &&
+    !webRes.headers.has("content-encoding") &&
+    acceptEncoding.toLowerCase().includes("gzip") &&
+    (contentType.includes("application/json") || contentType.startsWith("text/"));
+
+  if (canCompress) {
+    const compressed = await gzipAsync(bodyBytes);
+    res.setHeader("Content-Encoding", "gzip");
+    res.append("Vary", "Accept-Encoding");
+    res.removeHeader("Content-Length");
+    res.send(compressed);
+    return;
+  }
+
+  res.send(bodyBytes);
 }
 
 function normalizeExpressParams<TParams extends Record<string, string>>(

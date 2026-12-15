@@ -5,6 +5,7 @@ import {
   orderGroupMembersDeterministic,
 } from "@/domain/balance";
 import { formatInr } from "@/domain/money";
+import { buildSettlementPlan, SettlementPlanStep } from "@/domain/settlement";
 import { AppError } from "@/server/api/errors";
 import { AuthenticatedActor } from "@/server/auth/require-user";
 import { withFinancialTransaction } from "@/server/db/client";
@@ -18,8 +19,15 @@ import { groupMemberRepository } from "@/server/repositories/group-member.reposi
 import {
   GroupAccessContext,
   groupRepository,
+  GroupSyncRawBundle,
 } from "@/server/repositories/group.repository";
 import { userRepository } from "@/server/repositories/user.repository";
+import {
+  GroupExpenseDto,
+  GroupSettlementDto,
+  toGroupExpenseDto,
+  toGroupSettlementDto,
+} from "@/validation/expense-settlement";
 import {
   AddGroupMemberInput,
   AddPlaceholderMemberInput,
@@ -27,6 +35,7 @@ import {
   ChangeMemberRoleInput,
   CreateGroupInput,
   GROUP_TYPE_DEFAULT_EMOJI,
+  GroupActivityDto,
   GroupDetailDto,
   GroupDto,
   GroupListItemDto,
@@ -39,6 +48,52 @@ import {
   TransferOwnershipInput,
   UpdateGroupInput,
 } from "@/validation/group";
+import { GroupInviteDto, toGroupInviteDto } from "@/validation/invite";
+import type { ComputedMemberBalance } from "@/domain/balance";
+
+export interface GroupSyncSnapshotDto {
+  group: GroupDto;
+  callerMember: GroupMemberDto;
+  members: GroupMemberDto[];
+  balances: {
+    groupTotalPaise: number;
+    outstandingPaise: number;
+    members: ComputedMemberBalance[];
+    settlementPlan: SettlementPlanStep[];
+  };
+  expenses: GroupExpenseDto[];
+  settlements: GroupSettlementDto[];
+  invites: GroupInviteDto[];
+  activities: GroupActivityDto[];
+}
+
+function buildGroupSyncSnapshot(
+  bundle: GroupSyncRawBundle,
+  now: Date,
+): GroupSyncSnapshotDto {
+  const orderedMembers = orderGroupMembersDeterministic(bundle.allMembers);
+  const balances = computeGroupBalances({
+    members: orderedMembers,
+    expenses: bundle.expenses,
+    settlements: bundle.settlements,
+  });
+  const baseBalances = toGroupBalancesDto(balances);
+  const settlementPlan = buildSettlementPlan(balances.members);
+
+  return {
+    group: toGroupDto(bundle.group),
+    callerMember: toGroupMemberDto(bundle.callerMember),
+    members: orderedMembers.map(toGroupMemberDto),
+    balances: {
+      ...baseBalances,
+      settlementPlan,
+    },
+    expenses: bundle.expenses.map((e) => toGroupExpenseDto(e)),
+    settlements: bundle.settlements.map(toGroupSettlementDto),
+    invites: bundle.invites.map((inv) => toGroupInviteDto(inv, now)),
+    activities: bundle.activities.map(toGroupActivityDto),
+  };
+}
 
 const MAX_ACTIVE_GROUP_MEMBERS = 50;
 
@@ -134,6 +189,26 @@ export const groupService = {
       balances: toGroupBalancesDto(balances),
       recentActivities: recentActivities.map(toGroupActivityDto),
     };
+  },
+
+  async syncAllGroups(
+    actor: AuthenticatedActor,
+  ): Promise<GroupSyncSnapshotDto[]> {
+    const bundles = await groupRepository.listSyncBundlesForUser(actor.userId);
+    const now = new Date();
+    return bundles.map((bundle) => buildGroupSyncSnapshot(bundle, now));
+  },
+
+  async syncGroupDetail(
+    actor: AuthenticatedActor,
+    rawGroupId: string,
+  ): Promise<GroupSyncSnapshotDto> {
+    const access = await this.requireActiveAccess(rawGroupId, actor.userId);
+    const bundle = await groupRepository.findGroupSyncBundle(
+      access.group,
+      access.member,
+    );
+    return buildGroupSyncSnapshot(bundle, new Date());
   },
 
   async createGroup(

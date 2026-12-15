@@ -2,7 +2,9 @@ import { ClientSession, Filter, ObjectId } from "mongodb";
 import {
   ExpenseDoc,
   getCollections,
+  GroupActivityDoc,
   GroupDoc,
+  GroupInviteDoc,
   GroupMemberDoc,
   GroupStatus,
   SettlementDoc,
@@ -23,6 +25,32 @@ export interface GroupLedgerBundle {
   settlements: SettlementDoc[];
 }
 
+export interface GroupSyncRawBundle {
+  group: GroupDoc;
+  callerMember: GroupMemberDoc;
+  allMembers: GroupMemberDoc[];
+  expenses: ExpenseDoc[];
+  settlements: SettlementDoc[];
+  invites: GroupInviteDoc[];
+  activities: GroupActivityDoc[];
+}
+
+function groupByGroupId<T extends { groupId: ObjectId }>(
+  docs: readonly T[],
+): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const doc of docs) {
+    const key = doc.groupId.toHexString();
+    const list = map.get(key);
+    if (list) {
+      list.push(doc);
+    } else {
+      map.set(key, [doc]);
+    }
+  }
+  return map;
+}
+
 export const groupRepository = {
   /**
    * Returns active group + active caller membership, or null if either is missing.
@@ -34,24 +62,24 @@ export const groupRepository = {
     session?: ClientSession,
   ): Promise<GroupAccessContext | null> {
     const { groups, groupMembers } = await getCollections();
-    const group = await groups.findOne(
-      {
-        _id: groupId,
-        $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
-      },
-      { session },
-    );
-    if (!group) return null;
-
-    const member = await groupMembers.findOne(
-      {
-        groupId,
-        userId,
-        status: "active",
-      },
-      { session },
-    );
-    if (!member) return null;
+    const [group, member] = await Promise.all([
+      groups.findOne(
+        {
+          _id: groupId,
+          $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+        },
+        { session },
+      ),
+      groupMembers.findOne(
+        {
+          groupId,
+          userId,
+          status: "active",
+        },
+        { session },
+      ),
+    ]);
+    if (!group || !member) return null;
 
     return { group, member };
   },
@@ -174,6 +202,137 @@ export const groupRepository = {
         settlements: settlementsByGroup.get(key) ?? [],
       };
     });
+  },
+
+  async listSyncBundlesForUser(userId: ObjectId): Promise<GroupSyncRawBundle[]> {
+    const {
+      groups,
+      groupMembers,
+      expenses,
+      settlements,
+      groupInvites,
+      groupActivities,
+    } = await getCollections();
+
+    const callerMemberships = await groupMembers
+      .find({ userId, status: "active" })
+      .toArray();
+    if (callerMemberships.length === 0) return [];
+
+    const callerByGroup = new Map<string, GroupMemberDoc>();
+    const groupIds: ObjectId[] = [];
+    for (const m of callerMemberships) {
+      callerByGroup.set(m.groupId.toHexString(), m);
+      groupIds.push(m.groupId);
+    }
+
+    const matchedGroups = await groups
+      .find({
+        _id: { $in: groupIds },
+        $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+      })
+      .sort({ updatedAt: -1, _id: -1 })
+      .toArray();
+    if (matchedGroups.length === 0) return [];
+
+    const matchedIds = matchedGroups.map((g) => g._id);
+    const [allMembers, allExpenses, allSettlements, allInvites, allActivities] =
+      await Promise.all([
+        groupMembers.find({ groupId: { $in: matchedIds } }).toArray(),
+        expenses
+          .find({
+            groupId: { $in: matchedIds },
+            $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+          })
+          .sort({ expenseDate: -1, _id: -1 })
+          .toArray(),
+        settlements
+          .find({
+            groupId: { $in: matchedIds },
+            $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+          })
+          .sort({ settledOn: -1, _id: -1 })
+          .toArray(),
+        groupInvites
+          .find({ groupId: { $in: matchedIds } })
+          .sort({ createdAt: -1, _id: -1 })
+          .toArray(),
+        groupActivities
+          .find({ groupId: { $in: matchedIds } })
+          .sort({ createdAt: -1, _id: -1 })
+          .toArray(),
+      ]);
+
+    const membersByGroup = groupByGroupId(allMembers);
+    const expensesByGroup = groupByGroupId(allExpenses);
+    const settlementsByGroup = groupByGroupId(allSettlements);
+    const invitesByGroup = groupByGroupId(allInvites);
+    const activitiesByGroup = groupByGroupId(allActivities);
+
+    return matchedGroups.map((group) => {
+      const key = group._id.toHexString();
+      return {
+        group,
+        callerMember: callerByGroup.get(key)!,
+        allMembers: membersByGroup.get(key) ?? [],
+        expenses: expensesByGroup.get(key) ?? [],
+        settlements: settlementsByGroup.get(key) ?? [],
+        invites: invitesByGroup.get(key) ?? [],
+        activities: (activitiesByGroup.get(key) ?? []).slice(0, 100),
+      };
+    });
+  },
+
+  async findGroupSyncBundle(
+    group: GroupDoc,
+    callerMember: GroupMemberDoc,
+  ): Promise<GroupSyncRawBundle> {
+    const {
+      groupMembers,
+      expenses,
+      settlements,
+      groupInvites,
+      groupActivities,
+    } = await getCollections();
+    const groupId = group._id;
+
+    const [allMembers, allExpenses, allSettlements, allInvites, allActivities] =
+      await Promise.all([
+        groupMembers.find({ groupId }).toArray(),
+        expenses
+          .find({
+            groupId,
+            $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+          })
+          .sort({ expenseDate: -1, _id: -1 })
+          .toArray(),
+        settlements
+          .find({
+            groupId,
+            $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+          })
+          .sort({ settledOn: -1, _id: -1 })
+          .toArray(),
+        groupInvites
+          .find({ groupId })
+          .sort({ createdAt: -1, _id: -1 })
+          .toArray(),
+        groupActivities
+          .find({ groupId })
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(100)
+          .toArray(),
+      ]);
+
+    return {
+      group,
+      callerMember,
+      allMembers,
+      expenses: allExpenses,
+      settlements: allSettlements,
+      invites: allInvites,
+      activities: allActivities,
+    };
   },
 
   async findGroupLedgerBundle(

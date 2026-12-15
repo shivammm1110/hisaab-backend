@@ -28,6 +28,8 @@ export async function getMongoClient(): Promise<MongoClient> {
     const client = new MongoClient(env.mongodbUri, {
       maxPoolSize: 20,
       minPoolSize: 1,
+      connectTimeoutMS: 10000,
+      maxIdleTimeMS: 60000,
       serverSelectionTimeoutMS: 10000,
     });
     globalForMongo.__hisaabConnectPromise = client

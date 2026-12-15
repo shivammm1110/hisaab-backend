@@ -41,6 +41,17 @@ import {
 export const groupsRouter = Router();
 
 groupsRouter.get(
+  "/sync",
+  adaptRoute(
+    withApi(async (req) => {
+      const actor = await requireUser(req);
+      const snapshots = await groupService.syncAllGroups(actor);
+      return ok(snapshots);
+    }),
+  ),
+);
+
+groupsRouter.get(
   "/",
   adaptRoute(
     withApi(async (req) => {
@@ -60,6 +71,20 @@ groupsRouter.post(
       const body = await parseJsonBody(req, createGroupSchema);
       const detail = await groupService.createGroup(actor, body);
       return ok(detail, {}, 201);
+    }),
+  ),
+);
+
+groupsRouter.get(
+  "/:groupId/sync",
+  adaptRoute<{ groupId: string }>(
+    withApi<{ groupId: string }>(async (req, ctx) => {
+      const actor = await requireUser(req);
+      const snapshot = await groupService.syncGroupDetail(
+        actor,
+        ctx.params.groupId,
+      );
+      return ok(snapshot);
     }),
   ),
 );

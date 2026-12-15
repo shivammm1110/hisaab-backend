@@ -1,6 +1,7 @@
 import { createApp } from "@/app";
 import { getEnv, loadEnvFiles } from "@/lib/env";
-import { closeMongoClient } from "@/server/db/client";
+import { getAuth } from "@/server/auth/auth";
+import { closeMongoClient, getMongoClient } from "@/server/db/client";
 
 loadEnvFiles();
 
@@ -17,6 +18,10 @@ const server = app.listen(env.port, env.host, () => {
       nodeEnv: env.nodeEnv,
     }),
   );
+
+  // Pre-warm MongoDB connection pool and Better Auth instance in background
+  // so the first client request after startup avoids TLS + index setup delay.
+  void Promise.all([getMongoClient(), getAuth()]).catch(() => undefined);
 });
 
 let shuttingDown = false;

@@ -163,6 +163,37 @@ describe("Module M3: Groups & Trips", () => {
     const addedKaran = ((await addWhenActive.json()) as { data: GroupMemberDto }).data;
     expect(addedKaran.isPlaceholder).toBe(true);
     expect(addedKaran.displayName).toBe("Karan");
+
+    // 7. Batched group sync endpoints return full snapshots & respect non-member 404 privacy
+    const allSyncRes = await apiReq("/api/v1/groups/sync", "GET", {
+      cookie: owner.cookie,
+    });
+    expect(allSyncRes.status).toBe(200);
+    const allSyncData = ((await allSyncRes.json()) as {
+      data: Array<{
+        group: GroupDto;
+        members: GroupMemberDto[];
+        balances: { groupTotalPaise: number; settlementPlan: unknown[] };
+        expenses: unknown[];
+        settlements: unknown[];
+        invites: unknown[];
+        activities: unknown[];
+      }>;
+    }).data;
+    expect(allSyncData).toHaveLength(1);
+    expect(allSyncData[0]!.group.id).toBe(groupId);
+    expect(allSyncData[0]!.members).toHaveLength(4);
+    expect(allSyncData[0]!.activities.length).toBeGreaterThan(0);
+
+    const singleSyncRes = await apiReq(`/api/v1/groups/${groupId}/sync`, "GET", {
+      cookie: owner.cookie,
+    });
+    expect(singleSyncRes.status).toBe(200);
+
+    const outSync = await apiReq(`/api/v1/groups/${groupId}/sync`, "GET", {
+      cookie: outsider.cookie,
+    });
+    expect(outSync.status).toBe(404);
   });
 
   it("enforces role hierarchy, MEMBER_HAS_BALANCE protection, atomic ownership transfer, leave, and soft delete", async () => {
