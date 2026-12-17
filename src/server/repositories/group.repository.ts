@@ -5,14 +5,11 @@ import {
   GroupActivityDoc,
   GroupDoc,
   GroupInviteDoc,
+  GroupKind,
   GroupMemberDoc,
   GroupStatus,
   SettlementDoc,
 } from "@/server/db/collections";
-
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 export interface GroupAccessContext {
   group: GroupDoc;
@@ -98,9 +95,56 @@ export const groupRepository = {
     );
   },
 
+  async findActiveDirectBetweenUsers(
+    userAId: ObjectId,
+    userBId: ObjectId,
+    session?: ClientSession,
+  ): Promise<GroupAccessContext | null> {
+    const { groups, groupMembers } = await getCollections();
+    const userAMemberships = await groupMembers
+      .find({ userId: userAId, status: "active" }, { session })
+      .toArray();
+    if (userAMemberships.length === 0) return null;
+
+    const candidateGroupIds = userAMemberships.map((m) => m.groupId);
+    const directGroups = await groups
+      .find(
+        {
+          _id: { $in: candidateGroupIds },
+          kind: "direct",
+          $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+        },
+        { session },
+      )
+      .sort({ updatedAt: -1, _id: -1 })
+      .toArray();
+    if (directGroups.length === 0) return null;
+
+    const directGroupIds = directGroups.map((g) => g._id);
+    const peerMembership = await groupMembers.findOne(
+      {
+        groupId: { $in: directGroupIds },
+        userId: userBId,
+        status: "active",
+      },
+      { session },
+    );
+    if (!peerMembership) return null;
+
+    const matchedGroup = directGroups.find((g) =>
+      g._id.equals(peerMembership.groupId),
+    );
+    const callerMember = userAMemberships.find((m) =>
+      m.groupId.equals(peerMembership.groupId),
+    );
+    if (!matchedGroup || !callerMember) return null;
+
+    return { group: matchedGroup, member: callerMember };
+  },
+
   async listActiveGroupsForUser(
     userId: ObjectId,
-    options: { status?: GroupStatus; q?: string } = {},
+    options: { kind?: GroupKind; status?: GroupStatus; q?: string } = {},
   ): Promise<
     Array<{
       group: GroupDoc;
@@ -130,17 +174,15 @@ export const groupRepository = {
       { _id: { $in: groupIds } },
       { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
     ];
+    if (options.kind === "direct") {
+      andConditions.push({ kind: "direct" });
+    } else if (options.kind === "group") {
+      andConditions.push({
+        $or: [{ kind: "group" }, { kind: { $exists: false } }],
+      });
+    }
     if (options.status) {
       andConditions.push({ status: options.status });
-    }
-    if (options.q) {
-      const escaped = escapeRegex(options.q);
-      andConditions.push({
-        $or: [
-          { name: { $regex: escaped, $options: "i" } },
-          { description: { $regex: escaped, $options: "i" } },
-        ],
-      });
     }
 
     const matchedGroups = await groups
@@ -159,12 +201,14 @@ export const groupRepository = {
             groupId: { $in: matchedIds },
             $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
           })
+          .sort({ expenseDate: -1, createdAt: -1, _id: -1 })
           .toArray(),
         settlements
           .find({
             groupId: { $in: matchedIds },
             $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
           })
+          .sort({ settledOn: -1, createdAt: -1, _id: -1 })
           .toArray(),
       ]);
 
@@ -192,7 +236,8 @@ export const groupRepository = {
       settlementsByGroup.set(key, arr);
     }
 
-    return matchedGroups.map((group) => {
+    const needle = options.q?.trim().toLowerCase();
+    const bundles = matchedGroups.map((group) => {
       const key = group._id.toHexString();
       return {
         group,
@@ -201,6 +246,26 @@ export const groupRepository = {
         expenses: expensesByGroup.get(key) ?? [],
         settlements: settlementsByGroup.get(key) ?? [],
       };
+    });
+
+    if (!needle) return bundles;
+
+    return bundles.filter((b) => {
+      if (b.group.name.toLowerCase().includes(needle)) return true;
+      if (b.group.description.toLowerCase().includes(needle)) return true;
+      if (
+        b.allMembers.some(
+          (m) =>
+            m.status === "active" &&
+            m.displayNameSnapshot.toLowerCase().includes(needle),
+        )
+      ) {
+        return true;
+      }
+      if (b.expenses[0]?.title.toLowerCase().includes(needle)) {
+        return true;
+      }
+      return false;
     });
   },
 
@@ -244,14 +309,14 @@ export const groupRepository = {
             groupId: { $in: matchedIds },
             $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
           })
-          .sort({ expenseDate: -1, _id: -1 })
+          .sort({ expenseDate: -1, createdAt: -1, _id: -1 })
           .toArray(),
         settlements
           .find({
             groupId: { $in: matchedIds },
             $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
           })
-          .sort({ settledOn: -1, _id: -1 })
+          .sort({ settledOn: -1, createdAt: -1, _id: -1 })
           .toArray(),
         groupInvites
           .find({ groupId: { $in: matchedIds } })
@@ -304,14 +369,14 @@ export const groupRepository = {
             groupId,
             $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
           })
-          .sort({ expenseDate: -1, _id: -1 })
+          .sort({ expenseDate: -1, createdAt: -1, _id: -1 })
           .toArray(),
         settlements
           .find({
             groupId,
             $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
           })
-          .sort({ settledOn: -1, _id: -1 })
+          .sort({ settledOn: -1, createdAt: -1, _id: -1 })
           .toArray(),
         groupInvites
           .find({ groupId })

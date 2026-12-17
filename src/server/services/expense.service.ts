@@ -314,7 +314,10 @@ export const expenseService = {
               actorUserId: actor.userId,
               members: activeMembers,
               type: "expense_added",
-              title: `New expense in ${access.group.name}`,
+              title:
+                (access.group.kind ?? "group") === "direct"
+                  ? `1-to-1 expense from ${access.member.displayNameSnapshot}`
+                  : `New expense in ${access.group.name}`,
               body: `${access.member.displayNameSnapshot} added "${input.title}" (${formatInr(input.totalPaise)})`,
               entityType: "expense",
               entityId: created._id,
@@ -511,7 +514,10 @@ export const expenseService = {
           actorUserId: actor.userId,
           members: activeMembers,
           type: "expense_updated",
-          title: `Expense updated in ${access.group.name}`,
+          title:
+            (access.group.kind ?? "group") === "direct"
+              ? `1-to-1 expense updated by ${access.member.displayNameSnapshot}`
+              : `Expense updated in ${access.group.name}`,
           body: `${access.member.displayNameSnapshot} updated "${nextTitle}" (${formatInr(nextTotalPaise)})`,
           entityType: "expense",
           entityId: updated._id,
@@ -603,7 +609,10 @@ export const expenseService = {
           actorUserId: actor.userId,
           members: activeMembers,
           type: "expense_deleted",
-          title: `Expense removed in ${access.group.name}`,
+          title:
+            (access.group.kind ?? "group") === "direct"
+              ? `1-to-1 expense removed by ${access.member.displayNameSnapshot}`
+              : `Expense removed in ${access.group.name}`,
           body: `${access.member.displayNameSnapshot} deleted "${existing.title}" (${formatInr(existing.totalPaise)})`,
           entityType: "balances",
           entityId: existing._id,

@@ -621,10 +621,203 @@ describe("Module M3: Groups & Trips", () => {
         .status,
     ).toBe(404);
 
-    const g2ReqNotif = await harness.db.collection("notifications").findOne({
-      entityId: new ObjectId(g2Stl.id),
-      type: "settlement_request",
+    // All notifications belonging to the deleted group (expenses, settlements, reminders) are deleted too
+    const g2NotifCount = await harness.db.collection("notifications").countDocuments({
+      $or: [
+        { groupId: new ObjectId(g2.group.id) },
+        { "metadata.groupId": g2.group.id },
+        { "metadata.removedFromGroupId": g2.group.id },
+      ],
     });
-    expect(g2ReqNotif?.metadata?.status).toBe("rejected");
+    expect(g2NotifCount).toBe(0);
+
+    // Owner's pending settlement notification for g2 is no longer listed via API either
+    const ownerNotifsRes = await apiReq("/api/v1/notifications", "GET", {
+      cookie: owner.cookie,
+    });
+    const ownerNotifs = (
+      (await ownerNotifsRes.json()) as {
+        data: { items: Array<{ entityId: string | null; groupId: string | null }> };
+      }
+    ).data.items;
+    expect(
+      ownerNotifs.some(
+        (n) => n.groupId === g2.group.id || n.entityId === g2Stl.id,
+      ),
+    ).toBe(false);
+  });
+
+  it("supports 1-to-1 direct splits with thread reuse, phone lookup, expense & settlement flow, and multi-member guards", async () => {
+    const alice = await registerAndSignInUser({
+      name: "Alice Verma",
+      email: "alice.direct@example.com",
+      phone: "9898980001",
+    });
+    const bob = await registerAndSignInUser({
+      name: "Bob Singh",
+      email: "bob.direct@example.com",
+      phone: "9898980002",
+    });
+    const charlie = await registerAndSignInUser({
+      name: "Charlie Roy",
+      email: "charlie.direct@example.com",
+      phone: "9898980003",
+    });
+
+    // 1. Alice searches Bob by phone number and creates a 1-to-1 direct split
+    const searchRes = await apiReq(
+      "/api/v1/users/search?phone=9898980002",
+      "GET",
+      { cookie: alice.cookie },
+    );
+    expect(searchRes.status).toBe(200);
+    const searchData = (
+      (await searchRes.json()) as { data: { found: boolean; user: { id: string } } }
+    ).data;
+    expect(searchData.found).toBe(true);
+    expect(searchData.user.id).toBe(bob.userId);
+
+    const directRes = await apiReq("/api/v1/groups", "POST", {
+      cookie: alice.cookie,
+      body: {
+        kind: "direct",
+        memberUserIds: [bob.userId],
+      },
+    });
+    expect(directRes.status).toBe(201);
+    const directDetail = ((await directRes.json()) as { data: GroupDetailDto }).data;
+    expect(directDetail.group.kind).toBe("direct");
+    expect(directDetail.members).toHaveLength(2);
+
+    const directId = directDetail.group.id;
+
+    // 2. Starting another direct split between the same pair (from Bob's side) reuses the exact same thread
+    const reuseRes = await apiReq("/api/v1/groups", "POST", {
+      cookie: bob.cookie,
+      body: {
+        kind: "direct",
+        memberUserIds: [alice.userId],
+      },
+    });
+    expect(reuseRes.status).toBe(201);
+    const reused = ((await reuseRes.json()) as { data: GroupDetailDto }).data;
+    expect(reused.group.id).toBe(directId);
+
+    // 3. Multi-person actions are blocked on direct splits
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${directId}/members`, "POST", {
+          cookie: alice.cookie,
+          body: { userId: charlie.userId },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${directId}/invites`, "POST", {
+          cookie: alice.cookie,
+          body: { expiryDays: 7 },
+        })
+      ).status,
+    ).toBe(400);
+
+    // 4. Create a normal multi-person group as well so filtering by kind & q works
+    const multiGroupRes = await apiReq("/api/v1/groups", "POST", {
+      cookie: alice.cookie,
+      body: {
+        name: "Flatmates 402",
+        type: "home",
+        memberUserIds: [bob.userId, charlie.userId],
+      },
+    });
+    expect(multiGroupRes.status).toBe(201);
+
+    // 5. Bob adds an expense in the 1-to-1 split -> listGroups reflects latestExpenseTitle & balance
+    const catsRes = await apiReq("/api/v1/categories", "GET", {
+      cookie: alice.cookie,
+    });
+    const catsData = (await catsRes.json()) as {
+      data: Array<{ id: string; kind: string }>;
+    };
+    const expenseCatId = catsData.data.find((c) => c.kind === "expense")!.id;
+
+    const aliceMember = directDetail.members.find((m) => m.userId === alice.userId)!;
+    const bobMember = directDetail.members.find((m) => m.userId === bob.userId)!;
+
+    const expRes = await apiReq(`/api/v1/groups/${directId}/expenses`, "POST", {
+      cookie: bob.cookie,
+      headers: { "Idempotency-Key": "direct-exp-1" },
+      body: {
+        title: "Dinner at Spice Route",
+        totalPaise: 120000,
+        splitType: "equal",
+        categoryId: expenseCatId,
+        expenseDate: "2026-12-17",
+        payers: [{ memberId: bobMember.id, paidPaise: 120000 }],
+        splits: [{ memberId: bobMember.id }, { memberId: aliceMember.id }],
+      },
+    });
+    expect(expRes.status).toBe(201);
+
+    const directOnlyListRes = await apiReq("/api/v1/groups?kind=direct", "GET", {
+      cookie: alice.cookie,
+    });
+    expect(directOnlyListRes.status).toBe(200);
+    const directOnly = (
+      (await directOnlyListRes.json()) as { data: GroupListItemDto[] }
+    ).data;
+    expect(directOnly).toHaveLength(1);
+    expect(directOnly[0]?.latestExpenseTitle).toBe("Dinner at Spice Route");
+    expect(directOnly[0]?.totalSpentPaise).toBe(120000);
+    expect(directOnly[0]?.callerNetPaise).toBe(-60000);
+    expect(directOnly[0]?.latestActivityAt).toBeTruthy();
+
+    const searchByExpenseRes = await apiReq(
+      "/api/v1/groups?q=Spice%20Route",
+      "GET",
+      { cookie: alice.cookie },
+    );
+    const byExpense = (
+      (await searchByExpenseRes.json()) as { data: GroupListItemDto[] }
+    ).data;
+    expect(byExpense.map((g) => g.group.id)).toEqual([directId]);
+
+    const groupsOnlyRes = await apiReq("/api/v1/groups?kind=group", "GET", {
+      cookie: alice.cookie,
+    });
+    const groupsOnly = (
+      (await groupsOnlyRes.json()) as { data: GroupListItemDto[] }
+    ).data;
+    expect(groupsOnly).toHaveLength(1);
+    expect(groupsOnly[0]?.group.name).toBe("Flatmates 402");
+
+    // 6. Alice sends settlement request and Bob confirms -> balances settle to 0
+    const stlRes = await apiReq(`/api/v1/groups/${directId}/settlements`, "POST", {
+      cookie: alice.cookie,
+      headers: { "Idempotency-Key": "direct-stl-1" },
+      body: {
+        fromMemberId: aliceMember.id,
+        toMemberId: bobMember.id,
+        amountPaise: 60000,
+        settledOn: "2026-12-17",
+      },
+    });
+    expect(stlRes.status).toBe(201);
+    const stlId = ((await stlRes.json()) as { data: { id: string } }).data.id;
+
+    const confirmRes = await apiReq(
+      `/api/v1/groups/${directId}/settlements/${stlId}/confirm`,
+      "POST",
+      { cookie: bob.cookie },
+    );
+    expect(confirmRes.status).toBe(200);
+
+    const settledListRes = await apiReq("/api/v1/groups?kind=direct", "GET", {
+      cookie: alice.cookie,
+    });
+    const settledList = (
+      (await settledListRes.json()) as { data: GroupListItemDto[] }
+    ).data;
+    expect(settledList[0]?.callerNetPaise).toBe(0);
   });
 });

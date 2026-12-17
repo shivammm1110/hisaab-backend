@@ -1,10 +1,12 @@
 import { ClientSession, Filter, ObjectId } from "mongodb";
+import { runAfterSessionCommit } from "@/server/db/client";
 import { getCollections, NotificationDoc } from "@/server/db/collections";
 import {
   buildTimestampCursorOrFilter,
   encodeTimestampIdCursor,
   TimestampIdCursor,
 } from "@/server/db/timestamp-cursor";
+import { notificationHub } from "@/server/realtime/notification-hub";
 
 export interface NotificationFilterOptions {
   userId: ObjectId;
@@ -98,7 +100,7 @@ export const notificationRepository = {
     session?: ClientSession,
   ): Promise<NotificationDoc | null> {
     const { notifications } = await getCollections();
-    return notifications.findOneAndUpdate(
+    const updated = await notifications.findOneAndUpdate(
       {
         _id: notificationId,
         userId,
@@ -107,6 +109,12 @@ export const notificationRepository = {
       { $set: { readAt } },
       { returnDocument: "after", session },
     );
+    if (updated) {
+      runAfterSessionCommit(session, () => {
+        notificationHub.publish(userId.toHexString(), "notification_read");
+      });
+    }
+    return updated;
   },
 
   async markAllReadForUser(
@@ -125,6 +133,84 @@ export const notificationRepository = {
       { $set: { readAt } },
       { session },
     );
+    if (res.modifiedCount > 0) {
+      runAfterSessionCommit(session, () => {
+        notificationHub.publish(userId.toHexString(), "notifications_read_all");
+      });
+    }
     return res.modifiedCount;
+  },
+
+  async getSyncStatus(
+    userId: ObjectId,
+    session?: ClientSession,
+  ): Promise<{ unreadCount: number; totalCount: number; latestId: string | null }> {
+    const { notifications } = await getCollections();
+    const [unreadCount, totalCount, latestDoc] = await Promise.all([
+      notifications.countDocuments(
+        {
+          userId,
+          $or: [{ readAt: null }, { readAt: { $exists: false } }],
+        },
+        { session },
+      ),
+      notifications.countDocuments({ userId }, { session }),
+      notifications.findOne(
+        { userId },
+        { sort: { createdAt: -1, _id: -1 }, projection: { _id: 1 }, session },
+      ),
+    ]);
+
+    return {
+      unreadCount,
+      totalCount,
+      latestId: latestDoc ? latestDoc._id.toHexString() : null,
+    };
+  },
+
+  async deleteByIdForUser(
+    notificationId: ObjectId,
+    userId: ObjectId,
+    session?: ClientSession,
+  ): Promise<NotificationDoc | null> {
+    const { notifications } = await getCollections();
+    const deleted = await notifications.findOneAndDelete(
+      { _id: notificationId, userId },
+      { session },
+    );
+    if (deleted) {
+      runAfterSessionCommit(session, () => {
+        notificationHub.publish(userId.toHexString(), "notification_deleted");
+      });
+    }
+    return deleted;
+  },
+
+  async deleteByGroupId(
+    groupId: ObjectId,
+    session?: ClientSession,
+  ): Promise<number> {
+    const { notifications } = await getCollections();
+    const groupIdHex = groupId.toHexString();
+    const filter: Filter<NotificationDoc> = {
+      $or: [
+        { groupId },
+        { "metadata.groupId": groupIdHex },
+        { "metadata.removedFromGroupId": groupIdHex },
+      ],
+    };
+    const affected = await notifications
+      .find(filter, { projection: { userId: 1 }, session })
+      .toArray();
+    if (affected.length === 0) return 0;
+
+    const affectedUserIds = affected.map((d) => d.userId.toHexString());
+    const res = await notifications.deleteMany(filter, { session });
+    if (res.deletedCount > 0) {
+      runAfterSessionCommit(session, () => {
+        notificationHub.publish(affectedUserIds, "group_deleted");
+      });
+    }
+    return res.deletedCount;
   },
 };

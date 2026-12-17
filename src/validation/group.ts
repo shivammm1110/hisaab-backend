@@ -3,6 +3,7 @@ import { isValidCalendarDate } from "@/lib/dates";
 import {
   GroupActivityDoc,
   GroupDoc,
+  GroupKind,
   GroupMemberDoc,
   GroupStatus,
   GroupType,
@@ -11,6 +12,8 @@ import {
 } from "@/server/db/collections";
 import { ComputedGroupBalances, ComputedMemberBalance } from "@/domain/balance";
 import { objectIdStringSchema } from "./personal";
+
+export const groupKindSchema = z.enum(["group", "direct"]);
 
 export const groupTypeSchema = z.enum([
   "trip",
@@ -49,6 +52,7 @@ const optionalCalendarDateInput = z
 
 export const listGroupsQuerySchema = z
   .object({
+    kind: groupKindSchema.optional(),
     status: groupStatusSchema.optional(),
     q: z
       .string()
@@ -61,11 +65,13 @@ export const listGroupsQuerySchema = z
 
 export const createGroupSchema = z
   .object({
+    kind: groupKindSchema.default("group"),
     name: z
       .string()
       .trim()
-      .min(1, "Group name is required.")
-      .max(60, "Group name must be at most 60 characters."),
+      .max(60, "Group name must be at most 60 characters.")
+      .optional()
+      .default(""),
     type: groupTypeSchema.default("friends"),
     emoji: z.string().trim().max(16).optional(),
     description: z
@@ -94,9 +100,28 @@ export const createGroupSchema = z
       .default([]),
   })
   .strict()
-  .refine((d) => !(d.startsOn && d.endsOn && d.endsOn < d.startsOn), {
-    message: "End date cannot be before start date.",
-    path: ["endsOn"],
+  .superRefine((d, ctx) => {
+    if (d.kind === "group" && d.name.trim().length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Group name is required.",
+        path: ["name"],
+      });
+    }
+    if (d.kind === "direct" && d.placeholderMemberNames.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "One-to-One splits only support registered users.",
+        path: ["placeholderMemberNames"],
+      });
+    }
+    if (d.startsOn && d.endsOn && d.endsOn < d.startsOn) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "End date cannot be before start date.",
+        path: ["endsOn"],
+      });
+    }
   });
 
 export const updateGroupSchema = z
@@ -185,6 +210,7 @@ export type TransferOwnershipInput = z.infer<typeof transferOwnershipSchema>;
 
 export interface GroupDto {
   id: string;
+  kind: GroupKind;
   name: string;
   type: GroupType;
   emoji: string;
@@ -228,6 +254,8 @@ export interface GroupListItemDto {
   members: GroupMemberDto[];
   totalSpentPaise: number;
   callerNetPaise: number;
+  latestExpenseTitle: string | null;
+  latestActivityAt: string;
 }
 
 export interface GroupDetailDto {
@@ -245,6 +273,7 @@ export interface GroupDetailDto {
 export function toGroupDto(doc: GroupDoc): GroupDto {
   return {
     id: doc._id.toHexString(),
+    kind: doc.kind ?? "group",
     name: doc.name,
     type: doc.type,
     emoji: doc.emoji,

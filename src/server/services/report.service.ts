@@ -162,7 +162,13 @@ export const reportService = {
       parseObjectId(g.group.id, "groupId"),
     );
     const groupNameById = new Map(
-      allGroups.map((g) => [g.group.id, g.group.name]),
+      allGroups.map((g) => {
+        if (g.group.kind === "direct") {
+          const peer = g.members.find((m) => m.id !== g.callerMember.id);
+          return [g.group.id, peer?.displayName ?? g.group.name];
+        }
+        return [g.group.id, g.group.name];
+      }),
     );
 
     const [
@@ -262,7 +268,7 @@ export const reportService = {
       recentGroupActivities: recentGroupActivityDocs.map((doc) => {
         const dto = toGroupActivityDto(doc);
         const groupName = groupNameById.get(dto.groupId);
-        if (groupName && (!dto.metadata || !dto.metadata.groupName)) {
+        if (groupName) {
           dto.metadata = { ...(dto.metadata ?? {}), groupName };
         }
         return dto;

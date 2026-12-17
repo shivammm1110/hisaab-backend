@@ -1,4 +1,5 @@
 import { ClientSession, Filter, ObjectId } from "mongodb";
+import { runAfterSessionCommit } from "@/server/db/client";
 import {
   getCollections,
   GroupActivityDoc,
@@ -9,6 +10,7 @@ import {
   encodeTimestampIdCursor,
   TimestampIdCursor,
 } from "@/server/db/timestamp-cursor";
+import { notificationHub } from "@/server/realtime/notification-hub";
 
 export const groupActivityRepository = {
   async append(
@@ -102,6 +104,9 @@ export const groupActivityRepository = {
       ...data,
     };
     await notifications.insertOne(doc, { session });
+    runAfterSessionCommit(session, () => {
+      notificationHub.publish(data.userId.toHexString(), data.type);
+    });
     return doc;
   },
 
@@ -116,6 +121,10 @@ export const groupActivityRepository = {
       ...d,
     }));
     await notifications.insertMany(withIds, { session });
+    const recipientIds = withIds.map((d) => d.userId.toHexString());
+    runAfterSessionCommit(session, () => {
+      notificationHub.publish(recipientIds, withIds[0]!.type);
+    });
     return withIds;
   },
 
@@ -144,6 +153,9 @@ export const groupActivityRepository = {
     }
 
     const { notifications } = await getCollections();
+    const affected = await notifications
+      .find(filter, { projection: { userId: 1 }, session })
+      .toArray();
     await notifications.updateMany(
       filter,
       {
@@ -155,5 +167,11 @@ export const groupActivityRepository = {
       },
       { session },
     );
+    if (affected.length > 0) {
+      const recipientIds = affected.map((d) => d.userId.toHexString());
+      runAfterSessionCommit(session, () => {
+        notificationHub.publish(recipientIds, "settlement_responded");
+      });
+    }
   },
 };

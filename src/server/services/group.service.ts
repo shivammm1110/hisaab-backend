@@ -10,6 +10,7 @@ import { AppError } from "@/server/api/errors";
 import { AuthenticatedActor } from "@/server/auth/require-user";
 import { withFinancialTransaction } from "@/server/db/client";
 import {
+  GroupDoc,
   GroupMemberDoc,
   MemberRole,
   parseObjectId,
@@ -21,6 +22,7 @@ import {
   groupRepository,
   GroupSyncRawBundle,
 } from "@/server/repositories/group.repository";
+import { notificationRepository } from "@/server/repositories/notification.repository";
 import { settlementRepository } from "@/server/repositories/settlement.repository";
 import { userRepository } from "@/server/repositories/user.repository";
 import {
@@ -106,6 +108,31 @@ function requireAdminOrOwner(member: GroupMemberDoc): void {
   }
 }
 
+function requireMultiPersonGroup(group: GroupDoc): void {
+  if ((group.kind ?? "group") === "direct") {
+    throw AppError.badRequest(
+      "This action is only available for multi-person groups.",
+    );
+  }
+}
+
+function computeLatestActivityAt(params: {
+  groupUpdatedAt: Date;
+  expenses: readonly { createdAt: Date }[];
+  settlements: readonly { updatedAt?: Date; createdAt: Date }[];
+}): string {
+  let latestMs = params.groupUpdatedAt.getTime();
+  for (const e of params.expenses) {
+    const t = e.createdAt.getTime();
+    if (t > latestMs) latestMs = t;
+  }
+  for (const s of params.settlements) {
+    const t = (s.updatedAt ?? s.createdAt).getTime();
+    if (t > latestMs) latestMs = t;
+  }
+  return new Date(latestMs).toISOString();
+}
+
 export const groupService = {
   /**
    * Shared membership guard for all group-scoped modules (M3, M5, M6, M7, M8).
@@ -139,6 +166,7 @@ export const groupService = {
     const bundles = await groupRepository.listActiveGroupsForUser(
       actor.userId,
       {
+        kind: query.kind,
         status: query.status,
         q: query.q,
       },
@@ -162,6 +190,12 @@ export const groupService = {
           balances,
           b.callerMember._id.toHexString(),
         ),
+        latestExpenseTitle: b.expenses[0]?.title ?? null,
+        latestActivityAt: computeLatestActivityAt({
+          groupUpdatedAt: b.group.updatedAt,
+          expenses: b.expenses,
+          settlements: b.settlements,
+        }),
       };
     });
   },
@@ -216,6 +250,7 @@ export const groupService = {
     actor: AuthenticatedActor,
     input: CreateGroupInput,
   ): Promise<GroupDetailDto> {
+    const kind = input.kind ?? "group";
     const actorIdHex = actor.userId.toHexString();
     const uniqueMemberUserIds = Array.from(
       new Set(input.memberUserIds.filter((id) => id !== actorIdHex)),
@@ -223,6 +258,17 @@ export const groupService = {
     const cleanedPlaceholders = input.placeholderMemberNames
       .map((n) => n.trim())
       .filter((n) => n.length > 0);
+
+    if (kind === "direct") {
+      if (uniqueMemberUserIds.length !== 1 || cleanedPlaceholders.length > 0) {
+        throw AppError.validation(
+          "Select 1 registered friend to start a 1-to-1 split.",
+          { field: "memberUserIds" },
+        );
+      }
+    } else if (input.name.trim().length === 0) {
+      throw AppError.validation("Group name is required.", { field: "name" });
+    }
 
     if (
       1 + uniqueMemberUserIds.length + cleanedPlaceholders.length >
@@ -234,10 +280,13 @@ export const groupService = {
       );
     }
 
+    const effectiveType = kind === "direct" ? "friends" : input.type;
     const emoji =
-      input.emoji && input.emoji.length > 0
-        ? input.emoji
-        : GROUP_TYPE_DEFAULT_EMOJI[input.type];
+      kind === "direct"
+        ? "💬"
+        : input.emoji && input.emoji.length > 0
+          ? input.emoji
+          : GROUP_TYPE_DEFAULT_EMOJI[effectiveType];
 
     return withFinancialTransaction(async (session) => {
       const requestedUserObjIds = uniqueMemberUserIds.map((id) =>
@@ -261,17 +310,63 @@ export const groupService = {
         return match;
       });
 
+      if (kind === "direct") {
+        const friend = orderedRegistered[0]!;
+        const existingDirect = await groupRepository.findActiveDirectBetweenUsers(
+          actor.userId,
+          friend._id,
+          session,
+        );
+        if (existingDirect) {
+          let effectiveGroup = existingDirect.group;
+          if (effectiveGroup.status === "archived") {
+            const unarchived = await groupRepository.setStatus(
+              effectiveGroup._id,
+              "active",
+              session,
+            );
+            if (unarchived) effectiveGroup = unarchived;
+          }
+          const [bundle, recentActivities] = await Promise.all([
+            groupRepository.findGroupLedgerBundle(effectiveGroup._id, session),
+            groupActivityRepository.listRecentForGroup(
+              effectiveGroup._id,
+              25,
+              session,
+            ),
+          ]);
+          const orderedMembers = orderGroupMembersDeterministic(bundle.members);
+          const balances = computeGroupBalances({
+            members: orderedMembers,
+            expenses: bundle.expenses,
+            settlements: bundle.settlements,
+          });
+          return {
+            group: toGroupDto(effectiveGroup),
+            callerMember: toGroupMemberDto(existingDirect.member),
+            members: orderedMembers.map(toGroupMemberDto),
+            balances: toGroupBalancesDto(balances),
+            recentActivities: recentActivities.map(toGroupActivityDto),
+          };
+        }
+      }
+
       const now = new Date();
+      const groupName =
+        kind === "direct"
+          ? input.name.trim() || `${actor.user.name} & ${orderedRegistered[0]!.name}`
+          : input.name.trim();
       const group = await groupRepository.createGroup(
         {
-          name: input.name,
-          type: input.type,
+          name: groupName,
+          kind,
+          type: effectiveType,
           emoji,
           description: input.description ?? "",
           currency: "INR",
           status: "active",
-          startsOn: input.startsOn ?? null,
-          endsOn: input.endsOn ?? null,
+          startsOn: kind === "direct" ? null : (input.startsOn ?? null),
+          endsOn: kind === "direct" ? null : (input.endsOn ?? null),
           createdById: actor.userId,
           createdAt: now,
           updatedAt: now,
@@ -330,11 +425,16 @@ export const groupService = {
       const notifications = orderedRegistered.map((u, idx) => ({
         userId: u._id,
         type: "member_joined",
-        title: `Added to ${group.name}`,
-        body: `${actor.user.name} added you to this group.`,
+        title:
+          kind === "direct" ? "New 1-to-1 split" : `Added to ${group.name}`,
+        body:
+          kind === "direct"
+            ? `${actor.user.name} started a 1-to-1 split with you.`
+            : `${actor.user.name} added you to this group.`,
         groupId: group._id,
-        entityType: "members",
-        entityId: insertedMembers[idx + 1]!._id,
+        entityType: kind === "direct" ? "balances" : "members",
+        entityId:
+          kind === "direct" ? group._id : insertedMembers[idx + 1]!._id,
         readAt: null,
         createdAt: now,
       }));
@@ -347,7 +447,10 @@ export const groupService = {
             action: "group_created",
             entityType: "group",
             entityId: group._id,
-            summary: `${actor.user.name} created ${group.name}`,
+            summary:
+              kind === "direct"
+                ? `${actor.user.name} started a 1-to-1 split with ${orderedRegistered[0]!.name}`
+                : `${actor.user.name} created ${group.name}`,
             createdAt: now,
           },
           session,
@@ -384,6 +487,7 @@ export const groupService = {
         session,
       );
       requireAdminOrOwner(access.member);
+      requireMultiPersonGroup(access.group);
 
       const nextType = input.type ?? access.group.type;
       const nextStartsOn =
@@ -516,14 +620,7 @@ export const groupService = {
           },
           session,
         ),
-        groupActivityRepository.markSettlementRequestNotificationsResponded(
-          {
-            groupId: access.group._id,
-            nextStatus: "rejected",
-            now,
-          },
-          session,
-        ),
+        notificationRepository.deleteByGroupId(access.group._id, session),
       ]);
 
       return { deleted: true, id: deleted._id.toHexString() };
@@ -558,6 +655,7 @@ export const groupService = {
         session,
       );
       requireAdminOrOwner(access.member);
+      requireMultiPersonGroup(access.group);
 
       const targetUser = await userRepository.findActiveById(
         targetUserId,
@@ -673,6 +771,7 @@ export const groupService = {
         session,
       );
       requireAdminOrOwner(access.member);
+      requireMultiPersonGroup(access.group);
 
       const activeCount = await groupMemberRepository.countActiveMembers(
         access.group._id,
@@ -736,6 +835,7 @@ export const groupService = {
         {},
         session,
       );
+      requireMultiPersonGroup(access.group);
       if (access.member.role !== "owner") {
         throw AppError.forbidden("Only the group owner can change roles.");
       }
@@ -826,6 +926,7 @@ export const groupService = {
         session,
       );
       requireAdminOrOwner(access.member);
+      requireMultiPersonGroup(access.group);
 
       const target = await groupMemberRepository.findActiveMemberById(
         access.group._id,
@@ -920,6 +1021,9 @@ export const groupService = {
                   groupId: null,
                   entityType: null,
                   entityId: null,
+                  metadata: {
+                    removedFromGroupId: access.group._id.toHexString(),
+                  },
                   readAt: null,
                   createdAt: now,
                 },
@@ -944,6 +1048,7 @@ export const groupService = {
         {},
         session,
       );
+      requireMultiPersonGroup(access.group);
       if (access.member.role === "owner") {
         throw AppError.forbidden(
           "Transfer ownership to another active member before leaving this group.",
@@ -1008,6 +1113,7 @@ export const groupService = {
         {},
         session,
       );
+      requireMultiPersonGroup(access.group);
       if (access.member.role !== "owner") {
         throw AppError.forbidden(
           "Only the current owner can transfer ownership.",

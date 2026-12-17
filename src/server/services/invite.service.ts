@@ -105,6 +105,11 @@ export const inviteService = {
         { requireNotArchived: true },
         session,
       );
+      if ((access.group.kind ?? "group") === "direct") {
+        throw AppError.badRequest(
+          "Invite links are only available for multi-person groups.",
+        );
+      }
       requireAdminOrOwner(access.member);
 
       if (claimObjId) {

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import http from "node:http";
 import type { GroupDetailDto } from "@/validation/group";
 import type { CreatedInviteDto } from "@/validation/invite";
 import type {
@@ -9,6 +10,7 @@ import type {
 import type { CategoryDto } from "@/validation/personal";
 import { apiReq, registerAndSignInUser } from "../helpers/auth-test-helper";
 import {
+  getTestServer,
   startTestMongoHarness,
   TestMongoHarness,
 } from "../helpers/mongo-test-env";
@@ -347,5 +349,171 @@ describe("Module M7: Notifications & Activity", () => {
     ) as { data: GroupActivityPageDto }).data;
     expect(expOnly.items).toHaveLength(1);
     expect(expOnly.items[0]!.action).toBe("expense_added");
+  });
+
+  it("streams real-time SSE notifications, supports unread-count and delete-on-open, and deletes group notifications when group is deleted", async () => {
+    const owner = await registerAndSignInUser({
+      name: "Owner Stream",
+      email: "owner.stream.m7@example.com",
+    });
+    const alice = await registerAndSignInUser({
+      name: "Alice Stream",
+      email: "alice.stream.m7@example.com",
+    });
+    const outsider = await registerAndSignInUser({
+      name: "Outsider Stream",
+      email: "outsider.stream.m7@example.com",
+    });
+
+    const categories = ((
+      await (
+        await apiReq("/api/v1/categories", "GET", { cookie: owner.cookie })
+      ).json()
+    ) as { data: CategoryDto[] }).data;
+    const foodCat = categories.find((c) => c.name === "Food & Dining")!;
+
+    // Open real-time SSE stream for Alice before any group events arrive
+    const server = getTestServer();
+    const receivedChunks: string[] = [];
+    const sseReq = http.request({
+      hostname: "127.0.0.1",
+      port: server.port,
+      path: "/api/v1/notifications/stream",
+      method: "GET",
+      headers: {
+        cookie: alice.cookie,
+        origin: "http://localhost:3000",
+        accept: "text/event-stream",
+      },
+    });
+
+    const waitForEvent = async (predicate: (joined: string) => boolean) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const joined = receivedChunks.join("");
+        if (predicate(joined)) return joined;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for SSE event. Got:\n${receivedChunks.join("")}`);
+    };
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sseReq.once("error", reject);
+        sseReq.once("response", (res) => {
+          expect(res.statusCode).toBe(200);
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => receivedChunks.push(chunk));
+          resolve();
+        });
+        sseReq.end();
+      });
+
+      await waitForEvent((txt) => txt.includes('"reason":"connected"'));
+
+      // Owner creates group with Alice -> Alice receives real-time SSE event immediately
+      const createRes = await apiReq("/api/v1/groups", "POST", {
+        cookie: owner.cookie,
+        body: {
+          name: "Live Stream Trip",
+          type: "trip",
+          memberUserIds: [alice.userId],
+        },
+      });
+      expect(createRes.status).toBe(201);
+      const detail = ((await createRes.json()) as { data: GroupDetailDto }).data;
+      const groupId = detail.group.id;
+      const ownerMemberId = detail.callerMember.id;
+      const aliceMemberId = detail.members.find((m) => m.userId === alice.userId)!.id;
+
+      await waitForEvent(
+        (txt) => txt.includes('"unreadCount":1') && txt.includes('"reason":"member_joined"'),
+      );
+
+      // Owner adds expense -> unreadCount becomes 2 via SSE & /unread-count endpoint
+      const expRes = await apiReq(`/api/v1/groups/${groupId}/expenses`, "POST", {
+        cookie: owner.cookie,
+        headers: { "Idempotency-Key": "m7-stream-exp-1" },
+        body: {
+          title: "Coffee",
+          totalPaise: 20000,
+          splitType: "equal",
+          categoryId: foodCat.id,
+          expenseDate: "2026-12-17",
+          payers: [{ memberId: ownerMemberId, paidPaise: 20000 }],
+          splits: [{ memberId: ownerMemberId }, { memberId: aliceMemberId }],
+        },
+      });
+      expect(expRes.status).toBe(201);
+
+      await waitForEvent(
+        (txt) => txt.includes('"unreadCount":2') && txt.includes('"reason":"expense_added"'),
+      );
+
+      const statusRes = await apiReq("/api/v1/notifications/unread-count", "GET", {
+        cookie: alice.cookie,
+      });
+      expect(statusRes.status).toBe(200);
+      const statusBody = (
+        (await statusRes.json()) as {
+          data: { unreadCount: number; totalCount: number; latestId: string | null };
+        }
+      ).data;
+      expect(statusBody.unreadCount).toBe(2);
+      expect(statusBody.totalCount).toBe(2);
+      expect(statusBody.latestId).toBeTruthy();
+
+      // Fetch Alice's notifications and delete one (as on opening that particular notification)
+      const listRes = await apiReq("/api/v1/notifications", "GET", {
+        cookie: alice.cookie,
+      });
+      const items = ((await listRes.json()) as { data: NotificationsPageDto }).data.items;
+      const firstId = items[0]!.id;
+
+      // Outsider cannot delete Alice's notification (404)
+      expect(
+        (
+          await apiReq(`/api/v1/notifications/${firstId}`, "DELETE", {
+            cookie: outsider.cookie,
+          })
+        ).status,
+      ).toBe(404);
+
+      const delOneRes = await apiReq(`/api/v1/notifications/${firstId}`, "DELETE", {
+        cookie: alice.cookie,
+      });
+      expect(delOneRes.status).toBe(200);
+      const delOneBody = (
+        (await delOneRes.json()) as {
+          data: { deleted: true; id: string; unreadCount: number };
+        }
+      ).data;
+      expect(delOneBody.deleted).toBe(true);
+      expect(delOneBody.id).toBe(firstId);
+      expect(delOneBody.unreadCount).toBe(1);
+
+      await waitForEvent((txt) => txt.includes('"reason":"notification_deleted"'));
+
+      // Deleting the group deletes all remaining notifications for that group and notifies Alice via SSE
+      const delGroupRes = await apiReq(`/api/v1/groups/${groupId}`, "DELETE", {
+        cookie: owner.cookie,
+      });
+      expect(delGroupRes.status).toBe(200);
+
+      await waitForEvent(
+        (txt) => txt.includes('"reason":"group_deleted"') && txt.includes('"unreadCount":0'),
+      );
+
+      const afterGroupDelRes = await apiReq("/api/v1/notifications", "GET", {
+        cookie: alice.cookie,
+      });
+      const afterGroupDel = (
+        (await afterGroupDelRes.json()) as { data: NotificationsPageDto }
+      ).data;
+      expect(afterGroupDel.items).toHaveLength(0);
+      expect(afterGroupDel.unreadCount).toBe(0);
+    } finally {
+      sseReq.destroy();
+    }
   });
 });

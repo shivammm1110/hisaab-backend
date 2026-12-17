@@ -86,6 +86,32 @@ export const notificationService = {
     };
   },
 
+  async getUnreadStatus(
+    actor: AuthenticatedActor,
+  ): Promise<{ unreadCount: number; totalCount: number; latestId: string | null }> {
+    return notificationRepository.getSyncStatus(actor.userId);
+  },
+
+  async deleteNotification(
+    actor: AuthenticatedActor,
+    rawNotificationId: string,
+  ): Promise<{ deleted: true; id: string; unreadCount: number }> {
+    const notificationId = parseObjectId(rawNotificationId, "notificationId");
+    const deleted = await notificationRepository.deleteByIdForUser(
+      notificationId,
+      actor.userId,
+    );
+    if (!deleted) {
+      throw AppError.notFound("Notification not found.");
+    }
+    const unreadCount = await notificationRepository.countUnread(actor.userId);
+    return {
+      deleted: true,
+      id: deleted._id.toHexString(),
+      unreadCount,
+    };
+  },
+
   async markAllNotificationsRead(
     actor: AuthenticatedActor,
     body: MarkAllReadBody,
@@ -180,10 +206,13 @@ export const notificationService = {
       60_000,
     );
 
+    const isDirect = (access.group.kind ?? "group") === "direct";
     const created = await groupActivityRepository.enqueueNotification({
       userId: target.userId,
       type: "payment_reminder",
-      title: `Balance reminder · ${access.group.name}`,
+      title: isDirect
+        ? `Balance reminder from ${access.member.displayNameSnapshot}`
+        : `Balance reminder · ${access.group.name}`,
       body: `${access.member.displayNameSnapshot} sent a gentle reminder for ${formatInr(input.amountPaise)}`,
       groupId: access.group._id,
       entityType: "balances",

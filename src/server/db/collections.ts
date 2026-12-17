@@ -1,10 +1,15 @@
-import { Collection, Db, ObjectId } from "mongodb";
+import {
+  Collection,
+  Db,
+  ObjectId,
+} from "mongodb";
 import { AppError } from "@/server/api/errors";
 import { getDb } from "./client";
 
 export type AppTheme = "light" | "dark" | "system";
 export type TransactionKind = "expense" | "income";
 export type GroupType = "trip" | "friends" | "family" | "home" | "event" | "other";
+export type GroupKind = "group" | "direct";
 export type GroupStatus = "active" | "archived";
 export type MemberRole = "owner" | "admin" | "member";
 export type MemberStatus = "active" | "left" | "removed";
@@ -104,6 +109,7 @@ export interface LoanPaymentDoc {
 export interface GroupDoc {
   _id: ObjectId;
   name: string;
+  kind?: GroupKind;
   type: GroupType;
   emoji: string;
   description: string;

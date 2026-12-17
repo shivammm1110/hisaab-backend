@@ -13,6 +13,32 @@ const globalForMongo = globalThis as unknown as {
   __hisaabConnectPromise?: Promise<MongoClient>;
 };
 
+const sessionAfterCommitCallbacks = new WeakMap<ClientSession, Array<() => void>>();
+
+/**
+ * Registers a side-effect (such as SSE real-time push) to run ONLY after the
+ * surrounding MongoDB transaction commits, or immediately if no session is active.
+ */
+export function runAfterSessionCommit(
+  session: ClientSession | undefined,
+  callback: () => void,
+): void {
+  if (!session) {
+    try {
+      callback();
+    } catch {
+      // Best-effort post-commit hook.
+    }
+    return;
+  }
+  const existing = sessionAfterCommitCallbacks.get(session);
+  if (existing) {
+    existing.push(callback);
+  } else {
+    sessionAfterCommitCallbacks.set(session, [callback]);
+  }
+}
+
 export const FINANCIAL_TXN_OPTIONS: TransactionOptions = {
   readConcern: { level: "snapshot" },
   writeConcern: { w: "majority" },
@@ -94,10 +120,21 @@ export async function withFinancialTransaction<T>(
   try {
     let result!: T;
     await session.withTransaction(async () => {
+      sessionAfterCommitCallbacks.set(session, []);
       result = await fn(session);
     }, options);
+
+    const callbacks = sessionAfterCommitCallbacks.get(session) ?? [];
+    for (const cb of callbacks) {
+      try {
+        cb();
+      } catch {
+        // Post-commit hooks must never break committed writes.
+      }
+    }
     return result;
   } finally {
+    sessionAfterCommitCallbacks.delete(session);
     await session.endSession();
   }
 }

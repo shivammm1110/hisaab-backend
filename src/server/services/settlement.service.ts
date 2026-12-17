@@ -327,6 +327,10 @@ export const settlementService = {
 
           // Notify User B (the designated recipient) to verify payment receipt.
           if (!targetRecipientUserId.equals(actor.userId)) {
+            const isDirect = (access.group.kind ?? "group") === "direct";
+            const contextText = isDirect
+              ? "in your 1-to-1 split"
+              : `in ${access.group.name}`;
             const relatedPart =
               relatedExpenses.length > 0
                 ? ` · Expenses: ${relatedExpenses.slice(0, 2).join(", ")}`
@@ -335,8 +339,10 @@ export const settlementService = {
             notifications.push({
               userId: targetRecipientUserId,
               type: "settlement_request",
-              title: `Settlement request in ${access.group.name}`,
-              body: `${fromMember.displayNameSnapshot} has sent you a settlement request of ${formatInr(input.amountPaise)} in ${access.group.name}. Please verify whether you have received the payment.${relatedPart}${notePart}`,
+              title: isDirect
+                ? `Settlement request from ${fromMember.displayNameSnapshot}`
+                : `Settlement request in ${access.group.name}`,
+              body: `${fromMember.displayNameSnapshot} has sent you a settlement request of ${formatInr(input.amountPaise)} ${contextText}. Please verify whether you have received the payment.${relatedPart}${notePart}`,
               groupId: access.group._id,
               entityType: "settlement",
               entityId: created._id,
@@ -522,15 +528,23 @@ export const settlementService = {
       }> = [];
 
       if (senderUserId && !senderUserId.equals(actor.userId)) {
+        const isDirect = (access.group.kind ?? "group") === "direct";
+        const contextText = isDirect
+          ? "in your 1-to-1 split"
+          : `in ${access.group.name}`;
         notifications.push({
           userId: senderUserId,
           type: isConfirm ? "settlement_confirmed" : "settlement_rejected",
           title: isConfirm
-            ? `Settlement confirmed in ${access.group.name}`
-            : `Settlement rejected in ${access.group.name}`,
+            ? isDirect
+              ? `Settlement confirmed by ${toName}`
+              : `Settlement confirmed in ${access.group.name}`
+            : isDirect
+              ? `Settlement rejected by ${toName}`
+              : `Settlement rejected in ${access.group.name}`,
           body: isConfirm
-            ? `${toName} confirmed your settlement request of ${formatInr(updated.amountPaise)} in ${access.group.name}.`
-            : `${toName} rejected your settlement request of ${formatInr(updated.amountPaise)} in ${access.group.name}.${rejectionNote ? ` Note: ${rejectionNote}` : ""}`,
+            ? `${toName} confirmed your settlement request of ${formatInr(updated.amountPaise)} ${contextText}.`
+            : `${toName} rejected your settlement request of ${formatInr(updated.amountPaise)} ${contextText}.${rejectionNote ? ` Note: ${rejectionNote}` : ""}`,
           groupId: access.group._id,
           entityType: "settlement",
           entityId: updated._id,
