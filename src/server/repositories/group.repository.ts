@@ -174,13 +174,6 @@ export const groupRepository = {
       { _id: { $in: groupIds } },
       { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
     ];
-    if (options.kind === "direct") {
-      andConditions.push({ kind: "direct" });
-    } else if (options.kind === "group") {
-      andConditions.push({
-        $or: [{ kind: "group" }, { kind: { $exists: false } }],
-      });
-    }
     if (options.status) {
       andConditions.push({ status: options.status });
     }
@@ -237,7 +230,7 @@ export const groupRepository = {
     }
 
     const needle = options.q?.trim().toLowerCase();
-    const bundles = matchedGroups.map((group) => {
+    const rawBundles = matchedGroups.map((group) => {
       const key = group._id.toHexString();
       return {
         group,
@@ -248,9 +241,23 @@ export const groupRepository = {
       };
     });
 
-    if (!needle) return bundles;
+    const isOneToOneBundle = (b: {
+      group: GroupDoc;
+      allMembers: GroupMemberDoc[];
+    }) =>
+      (b.group.kind ?? "group") === "direct" ||
+      b.allMembers.filter((m) => m.status === "active").length === 2;
 
-    return bundles.filter((b) => {
+    const kindFiltered =
+      options.kind === "direct"
+        ? rawBundles.filter(isOneToOneBundle)
+        : options.kind === "group"
+          ? rawBundles.filter((b) => !isOneToOneBundle(b))
+          : rawBundles;
+
+    if (!needle) return kindFiltered;
+
+    return kindFiltered.filter((b) => {
       if (b.group.name.toLowerCase().includes(needle)) return true;
       if (b.group.description.toLowerCase().includes(needle)) return true;
       if (

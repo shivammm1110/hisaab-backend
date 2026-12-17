@@ -7,8 +7,13 @@ import { AuthenticatedActor } from "@/server/auth/require-user";
 import { withFinancialTransaction } from "@/server/db/client";
 import {
   CategoryDoc,
+  ExpenseEditEntryDoc,
+  ExpenseFieldChangeDoc,
+  ExpensePayerEmbedded,
+  ExpenseSplitEmbedded,
   GroupMemberDoc,
   parseObjectId,
+  SplitType,
 } from "@/server/db/collections";
 import { decodeDateIdCursor } from "@/server/db/date-cursor";
 import { categoryRepository } from "@/server/repositories/category.repository";
@@ -53,6 +58,142 @@ async function resolveAssignableExpenseCategory(
     );
   }
   return category;
+}
+
+const SPLIT_TYPE_LABELS: Record<SplitType, string> = {
+  equal: "Equal",
+  exact: "Exact",
+  percentage: "Percentage",
+  shares: "Shares",
+};
+
+function formatPayersSummary(
+  payers: readonly ExpensePayerEmbedded[],
+  memberNames: Map<string, string>,
+): string {
+  return [...payers]
+    .sort((a, b) => a.memberId.toHexString().localeCompare(b.memberId.toHexString()))
+    .map(
+      (p) =>
+        `${memberNames.get(p.memberId.toHexString()) ?? "Member"} ${formatInr(p.paidPaise)}`,
+    )
+    .join(", ");
+}
+
+function formatSplitsSummary(
+  splits: readonly ExpenseSplitEmbedded[],
+  memberNames: Map<string, string>,
+): string {
+  return [...splits]
+    .sort((a, b) => a.memberId.toHexString().localeCompare(b.memberId.toHexString()))
+    .map(
+      (s) =>
+        `${memberNames.get(s.memberId.toHexString()) ?? "Member"} ${formatInr(s.owedPaise)}`,
+    )
+    .join(", ");
+}
+
+function buildExpenseFieldChanges(params: {
+  existing: {
+    title: string;
+    totalPaise: number;
+    splitType: SplitType;
+    categoryId: ObjectId;
+    expenseDate: string;
+    note: string;
+    payers: readonly ExpensePayerEmbedded[];
+    splits: readonly ExpenseSplitEmbedded[];
+  };
+  next: {
+    title: string;
+    totalPaise: number;
+    splitType: SplitType;
+    categoryId: ObjectId;
+    expenseDate: string;
+    note: string;
+    payers: readonly ExpensePayerEmbedded[];
+    splits: readonly ExpenseSplitEmbedded[];
+  };
+  previousCategoryName: string;
+  nextCategoryName: string;
+  memberNames: Map<string, string>;
+}): ExpenseFieldChangeDoc[] {
+  const { existing, next, previousCategoryName, nextCategoryName, memberNames } =
+    params;
+  const changes: ExpenseFieldChangeDoc[] = [];
+
+  if (existing.title !== next.title) {
+    changes.push({
+      field: "title",
+      label: "Title",
+      fromValue: existing.title,
+      toValue: next.title,
+    });
+  }
+  if (existing.totalPaise !== next.totalPaise) {
+    changes.push({
+      field: "totalPaise",
+      label: "Amount",
+      fromValue: formatInr(existing.totalPaise),
+      toValue: formatInr(next.totalPaise),
+    });
+  }
+  if (existing.splitType !== next.splitType) {
+    changes.push({
+      field: "splitType",
+      label: "Split mode",
+      fromValue: SPLIT_TYPE_LABELS[existing.splitType],
+      toValue: SPLIT_TYPE_LABELS[next.splitType],
+    });
+  }
+  if (!existing.categoryId.equals(next.categoryId)) {
+    changes.push({
+      field: "categoryId",
+      label: "Category",
+      fromValue: previousCategoryName,
+      toValue: nextCategoryName,
+    });
+  }
+  if (existing.expenseDate !== next.expenseDate) {
+    changes.push({
+      field: "expenseDate",
+      label: "Date",
+      fromValue: existing.expenseDate,
+      toValue: next.expenseDate,
+    });
+  }
+  if (existing.note !== next.note) {
+    changes.push({
+      field: "note",
+      label: "Note",
+      fromValue: existing.note.trim().length > 0 ? existing.note : "None",
+      toValue: next.note.trim().length > 0 ? next.note : "None",
+    });
+  }
+
+  const prevPayers = formatPayersSummary(existing.payers, memberNames);
+  const nextPayers = formatPayersSummary(next.payers, memberNames);
+  if (prevPayers !== nextPayers) {
+    changes.push({
+      field: "payers",
+      label: "Paid by",
+      fromValue: prevPayers,
+      toValue: nextPayers,
+    });
+  }
+
+  const prevSplits = formatSplitsSummary(existing.splits, memberNames);
+  const nextSplits = formatSplitsSummary(next.splits, memberNames);
+  if (prevSplits !== nextSplits) {
+    changes.push({
+      field: "splits",
+      label: "Split breakdown",
+      fromValue: prevSplits,
+      toValue: nextSplits,
+    });
+  }
+
+  return changes;
 }
 
 function resolveDateRange(options: {
@@ -369,7 +510,18 @@ export const expenseService = {
         throw AppError.notFound("Expense not found.");
       }
 
+      const allMembers = await groupMemberRepository.listByGroup(
+        access.group._id,
+        {},
+        session,
+      );
+      const activeMembers = allMembers.filter((m) => m.status === "active");
+      const isOneToOne =
+        (access.group.kind ?? "group") === "direct" ||
+        activeMembers.length === 2;
+
       if (
+        !isOneToOne &&
         access.member.role === "member" &&
         !existing.createdById.equals(access.member._id)
       ) {
@@ -390,13 +542,6 @@ export const expenseService = {
         input.categoryId !== undefined &&
         !nextCategoryId.equals(existing.categoryId);
 
-      const allMembers = await groupMemberRepository.listByGroup(
-        access.group._id,
-        {},
-        session,
-      );
-      const activeMembers = allMembers.filter((m) => m.status === "active");
-
       const category = categoryChanged
         ? await resolveAssignableExpenseCategory(
             nextCategoryId,
@@ -410,6 +555,12 @@ export const expenseService = {
       if (!category) {
         throw AppError.notFound("Category not found.");
       }
+
+      const previousCategory = categoryChanged
+        ? ((
+            await categoryRepository.findByIds([existing.categoryId], session)
+          ).get(existing.categoryId.toHexString()) ?? null)
+        : category;
 
       const nextTotalPaise = input.totalPaise ?? existing.totalPaise;
       const nextSplitType = input.splitType ?? existing.splitType;
@@ -470,6 +621,36 @@ export const expenseService = {
       });
 
       const now = new Date();
+      const memberNames = new Map(
+        allMembers.map((m) => [m._id.toHexString(), m.displayNameSnapshot]),
+      );
+      const changes = buildExpenseFieldChanges({
+        existing,
+        next: {
+          title: nextTitle,
+          totalPaise: nextTotalPaise,
+          splitType: nextSplitType,
+          categoryId: category._id,
+          expenseDate: nextExpenseDate,
+          note: nextNote,
+          payers: validatedPayers,
+          splits: computedSplits,
+        },
+        previousCategoryName: previousCategory?.name ?? "Category",
+        nextCategoryName: category.name,
+        memberNames,
+      });
+      const editEntry: ExpenseEditEntryDoc | null =
+        changes.length > 0
+          ? {
+              version: input.expectedVersion + 1,
+              editedByMemberId: access.member._id,
+              editedByName: access.member.displayNameSnapshot,
+              editedAt: now,
+              changes,
+            }
+          : null;
+
       const updated = await expenseRepository.updateWithVersionCheck(
         access.group._id,
         existing._id,
@@ -486,6 +667,7 @@ export const expenseService = {
           splits: computedSplits,
           updatedAt: now,
         },
+        editEntry,
         session,
       );
 
@@ -494,6 +676,13 @@ export const expenseService = {
           "Someone else edited this expense. Reload the latest version before saving.",
         );
       }
+
+      const nextEditCount =
+        updated.editHistory?.length ?? existing.editHistory?.length ?? 0;
+      const changesText = changes
+        .slice(0, 3)
+        .map((c) => `${c.label}: ${c.fromValue} → ${c.toValue}`)
+        .join(", ");
 
       await Promise.all([
         groupRepository.touchUpdatedAt(access.group._id, now, session),
@@ -504,7 +693,17 @@ export const expenseService = {
             action: "expense_updated",
             entityType: "expense",
             entityId: updated._id,
-            summary: `${access.member.displayNameSnapshot} updated ${nextTitle} · ${formatInr(nextTotalPaise)}`,
+            summary:
+              changesText.length > 0
+                ? `${access.member.displayNameSnapshot} updated ${nextTitle} · ${changesText}`
+                : `${access.member.displayNameSnapshot} updated ${nextTitle} · ${formatInr(nextTotalPaise)}`,
+            metadata: {
+              type: "expense",
+              status: "updated",
+              editCount: nextEditCount,
+              editedByName: access.member.displayNameSnapshot,
+              changes,
+            },
             createdAt: now,
           },
           session,
@@ -514,11 +713,13 @@ export const expenseService = {
           actorUserId: actor.userId,
           members: activeMembers,
           type: "expense_updated",
-          title:
-            (access.group.kind ?? "group") === "direct"
-              ? `1-to-1 expense updated by ${access.member.displayNameSnapshot}`
-              : `Expense updated in ${access.group.name}`,
-          body: `${access.member.displayNameSnapshot} updated "${nextTitle}" (${formatInr(nextTotalPaise)})`,
+          title: isOneToOne
+            ? `1-to-1 expense updated by ${access.member.displayNameSnapshot}`
+            : `Expense updated in ${access.group.name}`,
+          body:
+            changesText.length > 0
+              ? `${access.member.displayNameSnapshot} edited "${nextTitle}" (${nextEditCount}×): ${changesText}`
+              : `${access.member.displayNameSnapshot} updated "${nextTitle}" (${formatInr(nextTotalPaise)})`,
           entityType: "expense",
           entityId: updated._id,
           now,

@@ -21,6 +21,11 @@ export const settlementStatusSchema = z.enum(["pending", "completed", "rejected"
 
 export const rejectSettlementSchema = z
   .object({
+    reason: z
+      .string()
+      .trim()
+      .max(240, "Rejection reason must be at most 240 characters.")
+      .optional(),
     note: z
       .string()
       .trim()
@@ -246,6 +251,21 @@ export interface ExpenseSplitDto {
   percentBp?: number;
 }
 
+export interface ExpenseFieldChangeDto {
+  field: string;
+  label: string;
+  fromValue: string;
+  toValue: string;
+}
+
+export interface ExpenseEditEntryDto {
+  version: number;
+  editedByMemberId: string;
+  editedByName: string;
+  editedAt: string;
+  changes: ExpenseFieldChangeDto[];
+}
+
 export interface GroupExpenseDto {
   id: string;
   groupId: string;
@@ -261,6 +281,8 @@ export interface GroupExpenseDto {
   version: number;
   payers: ExpensePayerDto[];
   splits: ExpenseSplitDto[];
+  editCount: number;
+  editHistory: ExpenseEditEntryDto[];
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -281,6 +303,7 @@ export interface GroupSettlementDto {
   toUserId: string | null;
   amountPaise: number;
   note: string;
+  rejectionReason: string | null;
   settledOn: string;
   status: SettlementStatus;
   requestedByMemberId: string;
@@ -341,6 +364,19 @@ export function toGroupExpenseDto(
       ...(s.shares !== undefined ? { shares: s.shares } : {}),
       ...(s.percentBp !== undefined ? { percentBp: s.percentBp } : {}),
     })),
+    editCount: doc.editHistory?.length ?? Math.max(0, doc.version - 1),
+    editHistory: (doc.editHistory ?? []).map((entry) => ({
+      version: entry.version,
+      editedByMemberId: entry.editedByMemberId.toHexString(),
+      editedByName: entry.editedByName,
+      editedAt: entry.editedAt.toISOString(),
+      changes: entry.changes.map((c) => ({
+        field: c.field,
+        label: c.label,
+        fromValue: c.fromValue,
+        toValue: c.toValue,
+      })),
+    })),
     createdAt: doc.createdAt.toISOString(),
     updatedAt: doc.updatedAt.toISOString(),
     deletedAt: doc.deletedAt ? doc.deletedAt.toISOString() : null,
@@ -358,6 +394,7 @@ export function toGroupSettlementDto(doc: SettlementDoc): GroupSettlementDto {
     toUserId: doc.toUserId ? doc.toUserId.toHexString() : null,
     amountPaise: doc.amountPaise,
     note: doc.note,
+    rejectionReason: doc.rejectionReason ?? null,
     settledOn: doc.settledOn,
     status: doc.status ?? "completed",
     requestedByMemberId: (doc.requestedByMemberId ?? doc.createdById).toHexString(),

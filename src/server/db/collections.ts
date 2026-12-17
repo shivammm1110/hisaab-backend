@@ -162,6 +162,21 @@ export interface ExpenseSplitEmbedded {
   percentBp?: number;
 }
 
+export interface ExpenseFieldChangeDoc {
+  field: string;
+  label: string;
+  fromValue: string;
+  toValue: string;
+}
+
+export interface ExpenseEditEntryDoc {
+  version: number;
+  editedByMemberId: ObjectId;
+  editedByName: string;
+  editedAt: Date;
+  changes: ExpenseFieldChangeDoc[];
+}
+
 export interface ExpenseDoc {
   _id: ObjectId;
   groupId: ObjectId;
@@ -177,6 +192,7 @@ export interface ExpenseDoc {
   idempotencyKey: string;
   payers: ExpensePayerEmbedded[];
   splits: ExpenseSplitEmbedded[];
+  editHistory?: ExpenseEditEntryDoc[];
   createdAt: Date;
   updatedAt: Date;
   deletedAt?: Date | null;
@@ -195,6 +211,7 @@ export interface SettlementDoc {
   note: string;
   settledOn: string;
   status?: SettlementStatus;
+  rejectionReason?: string | null;
   requestedByMemberId?: ObjectId;
   respondedByMemberId?: ObjectId | null;
   respondedAt?: Date | null;

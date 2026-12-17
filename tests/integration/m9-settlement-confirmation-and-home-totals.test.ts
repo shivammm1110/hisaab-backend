@@ -296,16 +296,19 @@ describe("Module M9: Settlement Confirmation & Home Tab Totals", () => {
       ).status,
     ).toBe(404);
 
-    // Scenario 3: Person B (recipient) rejects request -> balances stay ₹1,000, Person A receives rejection notification
+    // Scenario 3: Person B (recipient) rejects request with a reason -> balances stay ₹1,000, Person A receives rejection notification with reason
     const rejRes = await apiReq(
       `/api/v1/groups/${groupId}/settlements/${stlReq1.id}/reject`,
       "POST",
-      { cookie: personB.cookie, body: { note: "Payment not received yet" } },
+      {
+        cookie: personB.cookie,
+        body: { reason: "Payment not received yet" },
+      },
     );
     expect(rejRes.status).toBe(200);
-    expect(((await rejRes.json()) as { data: GroupSettlementDto }).data.status).toBe(
-      "rejected",
-    );
+    const rejData = ((await rejRes.json()) as { data: GroupSettlementDto }).data;
+    expect(rejData.status).toBe("rejected");
+    expect(rejData.rejectionReason).toBe("Payment not received yet");
 
     // Scenario 8: Approving a rejected request is blocked (422)
     expect(
@@ -332,11 +335,14 @@ describe("Module M9: Settlement Confirmation & Home Tab Totals", () => {
         await apiReq("/api/v1/notifications", "GET", { cookie: personA.cookie })
       ).json()
     ) as { data: NotificationsPageDto }).data;
-    expect(
-      aNotifsAfterReject.items.some(
-        (n) => n.type === "settlement_rejected" && n.entityId === stlReq1.id,
-      ),
-    ).toBe(true);
+    const rejectNotif = aNotifsAfterReject.items.find(
+      (n) => n.type === "settlement_rejected" && n.entityId === stlReq1.id,
+    );
+    expect(rejectNotif).toBeDefined();
+    expect(rejectNotif!.body).toContain("Reason: Payment not received yet");
+    expect(rejectNotif!.metadata?.rejectionReason).toBe(
+      "Payment not received yet",
+    );
 
     // Scenario 10: Partial settlement (₹400 -> confirm -> remaining ₹600 -> over-limit rejected -> remaining ₹600 confirmed)
     const partial1Res = await apiReq(`/api/v1/groups/${groupId}/settlements`, "POST", {

@@ -1,6 +1,11 @@
 import { ClientSession, Filter, ObjectId } from "mongodb";
 import { AppError, isMongoDuplicateKeyError } from "@/server/api/errors";
-import { ExpenseDoc, getCollections, SplitType } from "@/server/db/collections";
+import {
+  ExpenseDoc,
+  ExpenseEditEntryDoc,
+  getCollections,
+  SplitType,
+} from "@/server/db/collections";
 import {
   buildDateCursorOrFilter,
   DateIdCursor,
@@ -191,9 +196,22 @@ export const expenseRepository = {
       | "splits"
       | "updatedAt"
     >,
+    editEntry: ExpenseEditEntryDoc | null,
     session: ClientSession,
   ): Promise<ExpenseDoc | null> {
     const { expenses } = await getCollections();
+    const updateDoc: {
+      $set: Record<string, unknown>;
+      $push?: { editHistory: ExpenseEditEntryDoc };
+    } = {
+      $set: {
+        ...patch,
+        version: expectedVersion + 1,
+      },
+    };
+    if (editEntry) {
+      updateDoc.$push = { editHistory: editEntry };
+    }
     return expenses.findOneAndUpdate(
       {
         _id: expenseId,
@@ -201,12 +219,7 @@ export const expenseRepository = {
         version: expectedVersion,
         $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
       },
-      {
-        $set: {
-          ...patch,
-          version: expectedVersion + 1,
-        },
-      },
+      updateDoc,
       { returnDocument: "after", session },
     );
   },

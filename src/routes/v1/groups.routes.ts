@@ -410,7 +410,7 @@ groupsRouter.post(
         actor,
         ctx.params.groupId,
         ctx.params.settlementId,
-        body.note,
+        body.reason ?? body.note,
       );
       return ok(rejected);
     }),

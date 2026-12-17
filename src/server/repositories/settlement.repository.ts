@@ -225,11 +225,21 @@ export const settlementRepository = {
       settlementId: ObjectId;
       nextStatus: "completed" | "rejected";
       respondedByMemberId: ObjectId;
+      rejectionReason?: string | null;
       now: Date;
     },
     session: ClientSession,
   ): Promise<SettlementDoc | null> {
     const { settlements } = await getCollections();
+    const setFields: Record<string, unknown> = {
+      status: options.nextStatus,
+      respondedByMemberId: options.respondedByMemberId,
+      respondedAt: options.now,
+      updatedAt: options.now,
+    };
+    if (options.nextStatus === "rejected" && options.rejectionReason) {
+      setFields.rejectionReason = options.rejectionReason;
+    }
     return settlements.findOneAndUpdate(
       {
         _id: options.settlementId,
@@ -238,12 +248,7 @@ export const settlementRepository = {
         $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
       },
       {
-        $set: {
-          status: options.nextStatus,
-          respondedByMemberId: options.respondedByMemberId,
-          respondedAt: options.now,
-          updatedAt: options.now,
-        },
+        $set: setFields,
       },
       { returnDocument: "after", session },
     );

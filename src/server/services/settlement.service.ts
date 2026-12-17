@@ -470,12 +470,14 @@ export const settlementService = {
       }
 
       const now = new Date();
+      const rejectionNote = note?.trim() ?? "";
       const updated = await settlementRepository.transitionPendingStatus(
         {
           groupId: access.group._id,
           settlementId: existing._id,
           nextStatus,
           respondedByMemberId: access.member._id,
+          rejectionReason: !isConfirm && rejectionNote ? rejectionNote : null,
           now,
         },
         session,
@@ -488,7 +490,6 @@ export const settlementService = {
 
       const toName = toMember?.displayNameSnapshot ?? "Member";
       const fromName = fromMember?.displayNameSnapshot ?? "Member";
-      const rejectionNote = note?.trim() ?? "";
       const metadata: Record<string, unknown> = {
         settlementId: updated._id.toHexString(),
         groupId: access.group._id.toHexString(),
@@ -511,6 +512,7 @@ export const settlementService = {
         respondedByMemberId: access.member._id.toHexString(),
         respondedByName: access.member.displayNameSnapshot,
         settledOn: updated.settledOn,
+        rejectionReason: !isConfirm && rejectionNote ? rejectionNote : null,
         note: !isConfirm && rejectionNote ? rejectionNote : updated.note,
       };
 
@@ -544,7 +546,7 @@ export const settlementService = {
               : `Settlement rejected in ${access.group.name}`,
           body: isConfirm
             ? `${toName} confirmed your settlement request of ${formatInr(updated.amountPaise)} ${contextText}.`
-            : `${toName} rejected your settlement request of ${formatInr(updated.amountPaise)} ${contextText}.${rejectionNote ? ` Note: ${rejectionNote}` : ""}`,
+            : `${toName} rejected your settlement request of ${formatInr(updated.amountPaise)} ${contextText}.${rejectionNote ? ` Reason: ${rejectionNote}` : ""}`,
           groupId: access.group._id,
           entityType: "settlement",
           entityId: updated._id,
@@ -565,7 +567,7 @@ export const settlementService = {
             entityId: updated._id,
             summary: isConfirm
               ? `${fromName} paid ${formatInr(updated.amountPaise)} to ${toName} (Confirmed)`
-              : `${toName} rejected ${fromName}'s ${formatInr(updated.amountPaise)} settlement request`,
+              : `${toName} rejected ${fromName}'s ${formatInr(updated.amountPaise)} settlement request${rejectionNote ? ` · Reason: ${rejectionNote}` : ""}`,
             metadata,
             createdAt: now,
           },

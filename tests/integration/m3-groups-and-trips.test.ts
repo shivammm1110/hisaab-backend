@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ObjectId } from "mongodb";
+import type { GroupExpenseDto } from "@/validation/expense-settlement";
 import type {
   GroupDetailDto,
   GroupDto,
@@ -758,6 +759,9 @@ describe("Module M3: Groups & Trips", () => {
       },
     });
     expect(expRes.status).toBe(201);
+    const createdExpId = (
+      (await expRes.json()) as { data: GroupExpenseDto }
+    ).data.id;
 
     const directOnlyListRes = await apiReq("/api/v1/groups?kind=direct", "GET", {
       cookie: alice.cookie,
@@ -819,5 +823,91 @@ describe("Module M3: Groups & Trips", () => {
       (await settledListRes.json()) as { data: GroupListItemDto[] }
     ).data;
     expect(settledList[0]?.callerNetPaise).toBe(0);
+
+    // 7. Any 2-user named group is classified as One-to-One (?kind=direct)
+    const twoUserGroupRes = await apiReq("/api/v1/groups", "POST", {
+      cookie: alice.cookie,
+      body: {
+        name: "Weekend Duo",
+        type: "trip",
+        memberUserIds: [bob.userId],
+      },
+    });
+    expect(twoUserGroupRes.status).toBe(201);
+
+    const directAfterTwoUserRes = await apiReq(
+      "/api/v1/groups?kind=direct",
+      "GET",
+      { cookie: alice.cookie },
+    );
+    const directAfterTwoUser = (
+      (await directAfterTwoUserRes.json()) as { data: GroupListItemDto[] }
+    ).data;
+    expect(directAfterTwoUser.map((g) => g.group.name)).toContain("Weekend Duo");
+    expect(directAfterTwoUser).toHaveLength(2);
+
+    const groupsAfterTwoUserRes = await apiReq(
+      "/api/v1/groups?kind=group",
+      "GET",
+      { cookie: alice.cookie },
+    );
+    const groupsAfterTwoUser = (
+      (await groupsAfterTwoUserRes.json()) as { data: GroupListItemDto[] }
+    ).data;
+    expect(groupsAfterTwoUser.map((g) => g.group.name)).toEqual(["Flatmates 402"]);
+
+    // 8. In a 1-to-1 split, either active participant can edit expenses and full edit history is tracked
+    const edit1Res = await apiReq(
+      `/api/v1/groups/${directId}/expenses/${createdExpId}`,
+      "PATCH",
+      {
+        cookie: alice.cookie,
+        body: {
+          expectedVersion: 1,
+          title: "Dinner + Coffee",
+          totalPaise: 140000,
+          payers: [{ memberId: bobMember.id, paidPaise: 140000 }],
+          splits: [{ memberId: bobMember.id }, { memberId: aliceMember.id }],
+        },
+      },
+    );
+    expect(edit1Res.status).toBe(200);
+    const edited1 = ((await edit1Res.json()) as { data: GroupExpenseDto }).data;
+    expect(edited1.version).toBe(2);
+    expect(edited1.editCount).toBe(1);
+    expect(edited1.editHistory).toHaveLength(1);
+    expect(edited1.editHistory[0]?.editedByName).toBe("Alice Verma");
+    expect(edited1.editHistory[0]?.changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          field: "title",
+          label: "Title",
+          fromValue: "Dinner at Spice Route",
+          toValue: "Dinner + Coffee",
+        }),
+        expect.objectContaining({
+          field: "totalPaise",
+          label: "Amount",
+          fromValue: "₹1,200.00",
+          toValue: "₹1,400.00",
+        }),
+      ]),
+    );
+
+    const edit2Res = await apiReq(
+      `/api/v1/groups/${directId}/expenses/${createdExpId}`,
+      "PATCH",
+      {
+        cookie: alice.cookie,
+        body: {
+          expectedVersion: 2,
+          note: "Split adjusted after coffee",
+        },
+      },
+    );
+    expect(edit2Res.status).toBe(200);
+    const edited2 = ((await edit2Res.json()) as { data: GroupExpenseDto }).data;
+    expect(edited2.editCount).toBe(2);
+    expect(edited2.editHistory).toHaveLength(2);
   });
 });
