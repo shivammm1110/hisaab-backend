@@ -80,6 +80,7 @@ export const inviteService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
     const now = new Date();
     const docs = await inviteRepository.listByGroup(access.group._id, {

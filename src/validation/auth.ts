@@ -143,6 +143,11 @@ export interface UserPhoneSearchResultDto {
     id: string;
     name: string;
   } | null;
+  guest: {
+    id: string;
+    defaultName: string;
+  } | null;
+  savedContactName: string | null;
 }
 
 export function toUserDto(doc: UserDoc): UserDto {

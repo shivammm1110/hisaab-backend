@@ -2,6 +2,8 @@ import { verifyPassword } from "better-auth/crypto";
 import { AppError } from "@/server/api/errors";
 import { AuthenticatedActor } from "@/server/auth/require-user";
 import { withFinancialTransaction } from "@/server/db/client";
+import { guestUserRepository } from "@/server/repositories/guest-user.repository";
+import { userContactRepository } from "@/server/repositories/user-contact.repository";
 import { userRepository } from "@/server/repositories/user.repository";
 import {
   DeleteAccountInput,
@@ -55,17 +57,36 @@ export const userService = {
     actor: AuthenticatedActor,
     normalizedPhone: string,
   ): Promise<UserPhoneSearchResultDto> {
-    const match = await userRepository.findActiveByPhone(normalizedPhone);
-    if (!match) {
-      return { found: false, isSelf: false, user: null };
+    const [match, guest, contacts] = await Promise.all([
+      userRepository.findActiveByPhone(normalizedPhone),
+      guestUserRepository.findByPhone(normalizedPhone),
+      userContactRepository.findLookupForOwner(actor.userId),
+    ]);
+    const savedContactName = contacts.resolveByPhone(normalizedPhone);
+    if (match) {
+      return {
+        found: true,
+        isSelf: match._id.equals(actor.userId),
+        user: {
+          id: match._id.toHexString(),
+          name: match.name,
+        },
+        guest: null,
+        savedContactName:
+          contacts.resolveByUserId(match._id) ?? savedContactName,
+      };
     }
     return {
-      found: true,
-      isSelf: match._id.equals(actor.userId),
-      user: {
-        id: match._id.toHexString(),
-        name: match.name,
-      },
+      found: false,
+      isSelf: false,
+      user: null,
+      guest: guest
+        ? {
+            id: guest._id.toHexString(),
+            defaultName: guest.defaultName,
+          }
+        : null,
+      savedContactName,
     };
   },
 

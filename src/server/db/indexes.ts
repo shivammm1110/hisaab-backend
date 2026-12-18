@@ -204,5 +204,41 @@ export async function ensureIndexes(db: Db): Promise<void> {
       { identifier: 1 },
       { name: "verifications_identifier_idx" },
     ),
+
+    // 16. guestUsers & userContacts & guest groupMembers lookups
+    db.collection("guestUsers").createIndex(
+      { phone: 1 },
+      { name: "guest_users_phone_unique", unique: true },
+    ),
+    db.collection("userContacts").createIndex(
+      { ownerUserId: 1, targetPhone: 1 },
+      {
+        name: "user_contacts_owner_phone_unique",
+        unique: true,
+        partialFilterExpression: { targetPhone: { $type: "string" } },
+      },
+    ),
+    db.collection("userContacts").createIndex(
+      { ownerUserId: 1, targetUserId: 1 },
+      {
+        name: "user_contacts_owner_user_unique",
+        unique: true,
+        partialFilterExpression: { targetUserId: { $type: "objectId" } },
+      },
+    ),
+    db.collection("groupMembers").createIndex(
+      { guestUserId: 1 },
+      {
+        name: "gm_guest_user",
+        partialFilterExpression: { guestUserId: { $type: "objectId" } },
+      },
+    ),
+    db.collection("groupMembers").createIndex(
+      { guestPhone: 1 },
+      {
+        name: "gm_guest_phone",
+        partialFilterExpression: { guestPhone: { $type: "string" } },
+      },
+    ),
   ]);
 }

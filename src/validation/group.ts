@@ -24,7 +24,7 @@ export const groupTypeSchema = z.enum([
   "other",
 ]);
 
-export const groupStatusSchema = z.enum(["active", "archived"]);
+export const groupStatusSchema = z.enum(["active", "archived", "deleted"]);
 export const memberRoleSchema = z.enum(["owner", "admin", "member"]);
 
 export const GROUP_TYPE_DEFAULT_EMOJI: Record<GroupType, string> = {
@@ -63,6 +63,21 @@ export const listGroupsQuerySchema = z
   })
   .strict();
 
+export const guestMemberInputSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1, "Guest name is required.")
+      .max(50, "Guest name must be at most 50 characters."),
+    phone: z
+      .string()
+      .trim()
+      .min(1, "Mobile number is required.")
+      .max(32, "Mobile number is too long."),
+  })
+  .strict();
+
 export const createGroupSchema = z
   .object({
     kind: groupKindSchema.default("group"),
@@ -84,6 +99,11 @@ export const createGroupSchema = z
     endsOn: optionalCalendarDateInput,
     memberUserIds: z
       .array(objectIdStringSchema)
+      .max(49, "Groups support up to 50 active members including you.")
+      .optional()
+      .default([]),
+    guestMembers: z
+      .array(guestMemberInputSchema)
       .max(49, "Groups support up to 50 active members including you.")
       .optional()
       .default([]),
@@ -111,7 +131,7 @@ export const createGroupSchema = z
     if (d.kind === "direct" && d.placeholderMemberNames.length > 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "One-to-One splits only support registered users.",
+        message: "One-to-One splits require a phone number or registered account.",
         path: ["placeholderMemberNames"],
       });
     }
@@ -171,12 +191,31 @@ export const addPlaceholderMemberSchema = z
       .trim()
       .min(1, "Member name is required.")
       .max(50, "Member name must be at most 50 characters."),
+    phone: z
+      .string()
+      .trim()
+      .max(32, "Mobile number is too long.")
+      .optional(),
   })
   .strict();
 
 export const addRegisteredMemberSchema = z
   .object({
     userId: objectIdStringSchema,
+    customName: z
+      .string()
+      .trim()
+      .max(50, "Custom name must be at most 50 characters.")
+      .optional(),
+  })
+  .strict();
+
+export const updateMemberContactNameSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .max(50, "Custom name must be at most 50 characters."),
   })
   .strict();
 
@@ -202,6 +241,8 @@ export type CreateGroupInput = z.infer<typeof createGroupSchema>;
 export type CreateGroupPayload = z.input<typeof createGroupSchema>;
 export type UpdateGroupInput = z.infer<typeof updateGroupSchema>;
 export type ArchiveGroupInput = z.infer<typeof archiveGroupSchema>;
+export type GuestMemberInput = z.infer<typeof guestMemberInputSchema>;
+export type UpdateMemberContactNameInput = z.infer<typeof updateMemberContactNameSchema>;
 export type AddPlaceholderMemberInput = z.infer<typeof addPlaceholderMemberSchema>;
 export type AddRegisteredMemberInput = z.infer<typeof addRegisteredMemberSchema>;
 export type AddGroupMemberInput = z.infer<typeof addGroupMemberSchema>;
@@ -222,6 +263,8 @@ export interface GroupDto {
   createdById: string;
   createdAt: string;
   updatedAt: string;
+  deletedAt: string | null;
+  deletedByName: string | null;
 }
 
 export interface GroupMemberDto {
@@ -229,6 +272,9 @@ export interface GroupMemberDto {
   groupId: string;
   userId: string | null;
   isPlaceholder: boolean;
+  isGuest: boolean;
+  guestPhoneMasked: string | null;
+  hasCustomName: boolean;
   displayName: string;
   role: MemberRole;
   status: MemberStatus;
@@ -271,6 +317,8 @@ export interface GroupDetailDto {
 }
 
 export function toGroupDto(doc: GroupDoc): GroupDto {
+  const effectiveStatus: GroupStatus =
+    doc.deletedAt != null || doc.status === "deleted" ? "deleted" : doc.status;
   return {
     id: doc._id.toHexString(),
     kind: doc.kind ?? "group",
@@ -279,22 +327,38 @@ export function toGroupDto(doc: GroupDoc): GroupDto {
     emoji: doc.emoji,
     description: doc.description,
     currency: doc.currency,
-    status: doc.status,
+    status: effectiveStatus,
     startsOn: doc.startsOn ?? null,
     endsOn: doc.endsOn ?? null,
     createdById: doc.createdById.toHexString(),
     createdAt: doc.createdAt.toISOString(),
     updatedAt: doc.updatedAt.toISOString(),
+    deletedAt: doc.deletedAt ? doc.deletedAt.toISOString() : null,
+    deletedByName: doc.deletedByName ?? null,
   };
 }
 
-export function toGroupMemberDto(doc: GroupMemberDoc): GroupMemberDto {
+function maskPhone(phone: string | null | undefined): string | null {
+  if (!phone) return null;
+  const trimmed = phone.trim();
+  if (trimmed.length <= 4) return trimmed;
+  return `${trimmed.slice(0, trimmed.length - 4).replace(/\d/g, "•")}${trimmed.slice(-4)}`;
+}
+
+export function toGroupMemberDto(
+  doc: GroupMemberDoc,
+  customName?: string | null,
+): GroupMemberDto {
+  const trimmedCustom = customName?.trim() ?? "";
   return {
     id: doc._id.toHexString(),
     groupId: doc.groupId.toHexString(),
     userId: doc.userId ? doc.userId.toHexString() : null,
     isPlaceholder: doc.userId === null,
-    displayName: doc.displayNameSnapshot,
+    isGuest: doc.userId === null && Boolean(doc.guestPhone || doc.guestUserId),
+    guestPhoneMasked: maskPhone(doc.guestPhone),
+    hasCustomName: trimmedCustom.length > 0,
+    displayName: trimmedCustom.length > 0 ? trimmedCustom : doc.displayNameSnapshot,
     role: doc.role,
     status: doc.status,
     joinedAt: doc.joinedAt.toISOString(),

@@ -7,7 +7,9 @@ import type { Db } from "mongodb";
 import { tryNormalizePhoneNumber, tryNormalizeStrictTenDigitPhone } from "@/domain/phone";
 import { getEnv } from "@/lib/env";
 import { getDb, getMongoClient } from "@/server/db/client";
+import { UserDoc, parseObjectId } from "@/server/db/collections";
 import { sendTransactionalEmail } from "@/server/email/mailer";
+import { guestLinkService } from "@/server/services/guest-link.service";
 import { isStrongPassword } from "@/validation/auth";
 
 const TEST_OTP_CODE = "000000";
@@ -154,6 +156,13 @@ async function createAuthInstance() {
                 ...(env.devSkipEmailVerification ? { emailVerified: true } : {}),
               },
             };
+          },
+          after: async (user) => {
+            if (env.devSkipEmailVerification && user.emailVerified && user.id) {
+              await guestLinkService.linkVerifiedUserAccount(
+                parseObjectId(user.id, "userId"),
+              );
+            }
           },
         },
       },
@@ -322,6 +331,30 @@ async function createAuthInstance() {
 
         // In test mode (NODE_ENV=test or ALLOW_TEST_OTP=true), accept "000000" alongside real OTPs
         await applyTestOtpOverrideIfAllowed(db, ctx.path, body);
+      }),
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/email-otp/verify-email") {
+          const body = ctx.body as Record<string, unknown> | undefined;
+          const email =
+            typeof body?.email === "string"
+              ? body.email.trim().toLowerCase()
+              : "";
+          if (email) {
+            const verifiedUser = await db
+              .collection<UserDoc>("users")
+              .findOne(
+                {
+                  email,
+                  emailVerified: true,
+                  $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }],
+                },
+                { projection: { _id: 1 } },
+              );
+            if (verifiedUser) {
+              await guestLinkService.linkVerifiedUserAccount(verifiedUser._id);
+            }
+          }
+        }
       }),
     },
     plugins: [

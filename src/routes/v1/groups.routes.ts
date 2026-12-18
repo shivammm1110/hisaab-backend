@@ -31,6 +31,7 @@ import {
   listGroupsQuerySchema,
   transferOwnershipSchema,
   updateGroupSchema,
+  updateMemberContactNameSchema,
 } from "@/validation/group";
 import { createInviteSchema } from "@/validation/invite";
 import {
@@ -221,6 +222,23 @@ groupsRouter.delete(
         ctx.params.memberId,
       );
       return ok(result);
+    }),
+  ),
+);
+
+groupsRouter.put(
+  "/:groupId/members/:memberId/contact-name",
+  adaptRoute<{ groupId: string; memberId: string }>(
+    withApi<{ groupId: string; memberId: string }>(async (req, ctx) => {
+      const actor = await requireUser(req);
+      const body = await parseJsonBody(req, updateMemberContactNameSchema);
+      const updated = await groupService.updateMemberContactName(
+        actor,
+        ctx.params.groupId,
+        ctx.params.memberId,
+        body,
+      );
+      return ok(updated);
     }),
   ),
 );

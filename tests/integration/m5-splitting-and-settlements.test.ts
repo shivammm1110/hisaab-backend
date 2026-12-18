@@ -461,6 +461,15 @@ describe("Module M5: Splitting & Settlements", () => {
           })
       ).status,
     ).toBe(200);
+    // Strict creator-only edit rule: even Owner cannot edit Alice's expense (403)
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${groupId}/expenses/${aliceExp.id}`, "PATCH", {
+            cookie: owner.cookie,
+            body: { expectedVersion: 2, note: "Owner overwrite" },
+          })
+      ).status,
+    ).toBe(403);
 
     // 3. Check live balances & settlement plan
     // Owner: paid 90000 - owed (30000 + 20000) = +40000

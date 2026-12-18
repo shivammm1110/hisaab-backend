@@ -1,10 +1,12 @@
 import { ClientSession, ObjectId } from "mongodb";
 import {
+  ComputedMemberBalance,
   computeGroupBalances,
   getMemberNetPaise,
   orderGroupMembersDeterministic,
 } from "@/domain/balance";
 import { formatInr } from "@/domain/money";
+import { tryNormalizePhoneNumber } from "@/domain/phone";
 import { buildSettlementPlan, SettlementPlanStep } from "@/domain/settlement";
 import { AppError } from "@/server/api/errors";
 import { AuthenticatedActor } from "@/server/auth/require-user";
@@ -12,8 +14,10 @@ import { withFinancialTransaction } from "@/server/db/client";
 import {
   GroupDoc,
   GroupMemberDoc,
+  GuestUserDoc,
   MemberRole,
   parseObjectId,
+  UserDoc,
 } from "@/server/db/collections";
 import { groupActivityRepository } from "@/server/repositories/group-activity.repository";
 import { groupMemberRepository } from "@/server/repositories/group-member.repository";
@@ -22,8 +26,13 @@ import {
   groupRepository,
   GroupSyncRawBundle,
 } from "@/server/repositories/group.repository";
+import { guestUserRepository } from "@/server/repositories/guest-user.repository";
 import { notificationRepository } from "@/server/repositories/notification.repository";
 import { settlementRepository } from "@/server/repositories/settlement.repository";
+import {
+  ContactNameLookup,
+  userContactRepository,
+} from "@/server/repositories/user-contact.repository";
 import { userRepository } from "@/server/repositories/user.repository";
 import {
   GroupExpenseDto,
@@ -50,9 +59,9 @@ import {
   toGroupMemberDto,
   TransferOwnershipInput,
   UpdateGroupInput,
+  UpdateMemberContactNameInput,
 } from "@/validation/group";
 import { GroupInviteDto, toGroupInviteDto } from "@/validation/invite";
-import type { ComputedMemberBalance } from "@/domain/balance";
 
 export interface GroupSyncSnapshotDto {
   group: GroupDto;
@@ -70,9 +79,108 @@ export interface GroupSyncSnapshotDto {
   activities: GroupActivityDto[];
 }
 
+function mapMemberForViewer(
+  member: GroupMemberDoc,
+  actorUserId: ObjectId,
+  contactLookup?: ContactNameLookup,
+): GroupMemberDto {
+  const customName =
+    contactLookup && (!member.userId || !member.userId.equals(actorUserId))
+      ? contactLookup.resolve(member)
+      : null;
+  return toGroupMemberDto(member, customName);
+}
+
+type ResolvedPhoneParticipant =
+  | {
+      kind: "registered";
+      user: UserDoc;
+      phone: string;
+      customName: string;
+    }
+  | {
+      kind: "guest";
+      guestUser: GuestUserDoc;
+      phone: string;
+      customName: string;
+    };
+
+async function resolvePhoneParticipant(
+  params: {
+    actor: AuthenticatedActor;
+    name: string;
+    rawPhone: string;
+    now: Date;
+  },
+  session: ClientSession,
+): Promise<ResolvedPhoneParticipant> {
+  const cleanName = params.name.trim();
+  const normalizedPhone = tryNormalizePhoneNumber(params.rawPhone);
+  if (!normalizedPhone) {
+    throw AppError.validation("Enter a valid 10-digit mobile number.", {
+      field: "phone",
+    });
+  }
+  const actorPhone = params.actor.user.phone
+    ? tryNormalizePhoneNumber(params.actor.user.phone)
+    : null;
+  if (actorPhone && actorPhone === normalizedPhone) {
+    throw AppError.validation("You are already a member of this group.", {
+      field: "phone",
+    });
+  }
+
+  const regUser = await userRepository.findActiveByPhone(
+    normalizedPhone,
+    session,
+  );
+  if (regUser) {
+    return {
+      kind: "registered",
+      user: regUser,
+      phone: normalizedPhone,
+      customName: cleanName,
+    };
+  }
+
+  const guestUser = await guestUserRepository.findOrCreateByPhone(
+    {
+      phone: normalizedPhone,
+      defaultName: cleanName,
+      createdByUserId: params.actor.userId,
+      now: params.now,
+    },
+    session,
+  );
+
+  if (guestUser.linkedUserId) {
+    const linkedUser = await userRepository.findActiveById(
+      guestUser.linkedUserId,
+      session,
+    );
+    if (linkedUser) {
+      return {
+        kind: "registered",
+        user: linkedUser,
+        phone: normalizedPhone,
+        customName: cleanName,
+      };
+    }
+  }
+
+  return {
+    kind: "guest",
+    guestUser,
+    phone: normalizedPhone,
+    customName: cleanName,
+  };
+}
+
 function buildGroupSyncSnapshot(
   bundle: GroupSyncRawBundle,
+  actorUserId: ObjectId,
   now: Date,
+  contactLookup?: ContactNameLookup,
 ): GroupSyncSnapshotDto {
   const orderedMembers = orderGroupMembersDeterministic(bundle.allMembers);
   const balances = computeGroupBalances({
@@ -86,7 +194,9 @@ function buildGroupSyncSnapshot(
   return {
     group: toGroupDto(bundle.group),
     callerMember: toGroupMemberDto(bundle.callerMember),
-    members: orderedMembers.map(toGroupMemberDto),
+    members: orderedMembers.map((m) =>
+      mapMemberForViewer(m, actorUserId, contactLookup),
+    ),
     balances: {
       ...baseBalances,
       settlementPlan,
@@ -141,7 +251,7 @@ export const groupService = {
   async requireActiveAccess(
     rawGroupId: string,
     userId: ObjectId,
-    options: { requireNotArchived?: boolean } = {},
+    options: { requireNotArchived?: boolean; allowDeleted?: boolean } = {},
     session?: ClientSession,
   ): Promise<GroupAccessContext> {
     const groupId = parseObjectId(rawGroupId, "groupId");
@@ -153,6 +263,11 @@ export const groupService = {
     if (!access) {
       throw AppError.notFound("Group not found.");
     }
+    const isDeleted =
+      access.group.deletedAt != null || access.group.status === "deleted";
+    if (isDeleted && !options.allowDeleted) {
+      throw AppError.groupDeleted();
+    }
     if (options.requireNotArchived && access.group.status === "archived") {
       throw AppError.groupArchived();
     }
@@ -163,16 +278,15 @@ export const groupService = {
     actor: AuthenticatedActor,
     query: ListGroupsQuery,
   ): Promise<GroupListItemDto[]> {
-    const bundles = await groupRepository.listActiveGroupsForUser(
-      actor.userId,
-      {
+    const [bundles, contactLookup] = await Promise.all([
+      groupRepository.listActiveGroupsForUser(actor.userId, {
         kind: query.kind,
         status: query.status,
-        q: query.q,
-      },
-    );
+      }),
+      userContactRepository.findLookupForOwner(actor.userId),
+    ]);
 
-    return bundles.map((b) => {
+    const mapped = bundles.map((b) => {
       const balances = computeGroupBalances({
         members: b.allMembers,
         expenses: b.expenses,
@@ -184,7 +298,9 @@ export const groupService = {
       return {
         group: toGroupDto(b.group),
         callerMember: toGroupMemberDto(b.callerMember),
-        members: activeOrdered.map(toGroupMemberDto),
+        members: activeOrdered.map((m) =>
+          mapMemberForViewer(m, actor.userId, contactLookup),
+        ),
         totalSpentPaise: balances.groupTotalPaise,
         callerNetPaise: getMemberNetPaise(
           balances,
@@ -198,16 +314,36 @@ export const groupService = {
         }),
       };
     });
+
+    const needle = query.q?.trim().toLowerCase();
+    if (!needle) return mapped;
+
+    return mapped.filter((item) => {
+      if (item.group.name.toLowerCase().includes(needle)) return true;
+      if (item.group.description.toLowerCase().includes(needle)) return true;
+      if (
+        item.members.some((m) => m.displayName.toLowerCase().includes(needle))
+      ) {
+        return true;
+      }
+      if ((item.latestExpenseTitle ?? "").toLowerCase().includes(needle)) {
+        return true;
+      }
+      return false;
+    });
   },
 
   async getGroupDetail(
     actor: AuthenticatedActor,
     rawGroupId: string,
   ): Promise<GroupDetailDto> {
-    const access = await this.requireActiveAccess(rawGroupId, actor.userId);
-    const [bundle, recentActivities] = await Promise.all([
+    const access = await this.requireActiveAccess(rawGroupId, actor.userId, {
+      allowDeleted: true,
+    });
+    const [bundle, recentActivities, contactLookup] = await Promise.all([
       groupRepository.findGroupLedgerBundle(access.group._id),
       groupActivityRepository.listRecentForGroup(access.group._id, 25),
+      userContactRepository.findLookupForOwner(actor.userId),
     ]);
 
     const orderedMembers = orderGroupMembersDeterministic(bundle.members);
@@ -220,7 +356,9 @@ export const groupService = {
     return {
       group: toGroupDto(access.group),
       callerMember: toGroupMemberDto(access.member),
-      members: orderedMembers.map(toGroupMemberDto),
+      members: orderedMembers.map((m) =>
+        mapMemberForViewer(m, actor.userId, contactLookup),
+      ),
       balances: toGroupBalancesDto(balances),
       recentActivities: recentActivities.map(toGroupActivityDto),
     };
@@ -229,21 +367,28 @@ export const groupService = {
   async syncAllGroups(
     actor: AuthenticatedActor,
   ): Promise<GroupSyncSnapshotDto[]> {
-    const bundles = await groupRepository.listSyncBundlesForUser(actor.userId);
+    const [bundles, contactLookup] = await Promise.all([
+      groupRepository.listSyncBundlesForUser(actor.userId),
+      userContactRepository.findLookupForOwner(actor.userId),
+    ]);
     const now = new Date();
-    return bundles.map((bundle) => buildGroupSyncSnapshot(bundle, now));
+    return bundles.map((bundle) =>
+      buildGroupSyncSnapshot(bundle, actor.userId, now, contactLookup),
+    );
   },
 
   async syncGroupDetail(
     actor: AuthenticatedActor,
     rawGroupId: string,
   ): Promise<GroupSyncSnapshotDto> {
-    const access = await this.requireActiveAccess(rawGroupId, actor.userId);
-    const bundle = await groupRepository.findGroupSyncBundle(
-      access.group,
-      access.member,
-    );
-    return buildGroupSyncSnapshot(bundle, new Date());
+    const access = await this.requireActiveAccess(rawGroupId, actor.userId, {
+      allowDeleted: true,
+    });
+    const [bundle, contactLookup] = await Promise.all([
+      groupRepository.findGroupSyncBundle(access.group, access.member),
+      userContactRepository.findLookupForOwner(actor.userId),
+    ]);
+    return buildGroupSyncSnapshot(bundle, actor.userId, new Date(), contactLookup);
   },
 
   async createGroup(
@@ -258,11 +403,15 @@ export const groupService = {
     const cleanedPlaceholders = input.placeholderMemberNames
       .map((n) => n.trim())
       .filter((n) => n.length > 0);
+    const guestInputs = input.guestMembers ?? [];
 
     if (kind === "direct") {
-      if (uniqueMemberUserIds.length !== 1 || cleanedPlaceholders.length > 0) {
+      if (
+        cleanedPlaceholders.length > 0 ||
+        uniqueMemberUserIds.length + guestInputs.length !== 1
+      ) {
         throw AppError.validation(
-          "Select 1 registered friend to start a 1-to-1 split.",
+          "Select 1 friend or enter their mobile number to start a 1-to-1 split.",
           { field: "memberUserIds" },
         );
       }
@@ -271,7 +420,10 @@ export const groupService = {
     }
 
     if (
-      1 + uniqueMemberUserIds.length + cleanedPlaceholders.length >
+      1 +
+        uniqueMemberUserIds.length +
+        guestInputs.length +
+        cleanedPlaceholders.length >
       MAX_ACTIVE_GROUP_MEMBERS
     ) {
       throw AppError.validation(
@@ -289,6 +441,7 @@ export const groupService = {
           : GROUP_TYPE_DEFAULT_EMOJI[effectiveType];
 
     return withFinancialTransaction(async (session) => {
+      const now = new Date();
       const requestedUserObjIds = uniqueMemberUserIds.map((id) =>
         parseObjectId(id, "memberUserIds"),
       );
@@ -310,14 +463,106 @@ export const groupService = {
         return match;
       });
 
-      if (kind === "direct") {
-        const friend = orderedRegistered[0]!;
-        const existingDirect = await groupRepository.findActiveDirectBetweenUsers(
-          actor.userId,
-          friend._id,
+      const seenRegisteredIds = new Set(
+        orderedRegistered.map((u) => u._id.toHexString()),
+      );
+      const seenGuestIds = new Set<string>();
+      const resolvedGuests: Array<{
+        guestUser: GuestUserDoc;
+        phone: string;
+        customName: string;
+      }> = [];
+      const customAliasesToSave: Array<{
+        targetPhone?: string | null;
+        targetGuestId?: ObjectId | null;
+        targetUserId?: ObjectId | null;
+        customName: string;
+      }> = [];
+
+      for (const guestInput of guestInputs) {
+        const resolved = await resolvePhoneParticipant(
+          {
+            actor,
+            name: guestInput.name,
+            rawPhone: guestInput.phone,
+            now,
+          },
           session,
         );
+        if (resolved.kind === "registered") {
+          const hex = resolved.user._id.toHexString();
+          if (!seenRegisteredIds.has(hex)) {
+            seenRegisteredIds.add(hex);
+            orderedRegistered.push(resolved.user);
+          }
+          if (
+            resolved.customName.length > 0 &&
+            resolved.customName !== resolved.user.name
+          ) {
+            customAliasesToSave.push({
+              targetPhone: resolved.phone,
+              targetUserId: resolved.user._id,
+              customName: resolved.customName,
+            });
+          }
+        } else {
+          const guestHex = resolved.guestUser._id.toHexString();
+          if (!seenGuestIds.has(guestHex)) {
+            seenGuestIds.add(guestHex);
+            resolvedGuests.push({
+              guestUser: resolved.guestUser,
+              phone: resolved.phone,
+              customName: resolved.customName,
+            });
+          }
+          customAliasesToSave.push({
+            targetPhone: resolved.phone,
+            targetGuestId: resolved.guestUser._id,
+            customName: resolved.customName,
+          });
+        }
+      }
+
+      if (
+        1 +
+          orderedRegistered.length +
+          resolvedGuests.length +
+          cleanedPlaceholders.length >
+        MAX_ACTIVE_GROUP_MEMBERS
+      ) {
+        throw AppError.validation(
+          `Groups support up to ${MAX_ACTIVE_GROUP_MEMBERS} active members.`,
+          { field: "guestMembers" },
+        );
+      }
+
+      if (kind === "direct") {
+        let existingDirect: GroupAccessContext | null = null;
+        if (orderedRegistered.length === 1 && resolvedGuests.length === 0) {
+          existingDirect = await groupRepository.findActiveDirectBetweenUsers(
+            actor.userId,
+            orderedRegistered[0]!._id,
+            session,
+          );
+        } else if (orderedRegistered.length === 0 && resolvedGuests.length === 1) {
+          existingDirect =
+            await groupRepository.findActiveDirectBetweenOwnerAndGuest(
+              actor.userId,
+              resolvedGuests[0]!.guestUser._id,
+              session,
+            );
+        }
         if (existingDirect) {
+          for (const alias of customAliasesToSave) {
+            await userContactRepository.upsertAlias(
+              {
+                ownerUserId: actor.userId,
+                ...alias,
+                now,
+              },
+              session,
+            );
+          }
           let effectiveGroup = existingDirect.group;
           if (effectiveGroup.status === "archived") {
             const unarchived = await groupRepository.setStatus(
@@ -327,13 +572,14 @@ export const groupService = {
             );
             if (unarchived) effectiveGroup = unarchived;
           }
-          const [bundle, recentActivities] = await Promise.all([
+          const [bundle, recentActivities, contactLookup] = await Promise.all([
             groupRepository.findGroupLedgerBundle(effectiveGroup._id, session),
             groupActivityRepository.listRecentForGroup(
               effectiveGroup._id,
               25,
               session,
             ),
+            userContactRepository.findLookupForOwner(actor.userId, session),
           ]);
           const orderedMembers = orderGroupMembersDeterministic(bundle.members);
           const balances = computeGroupBalances({
@@ -343,18 +589,32 @@ export const groupService = {
           });
           return {
             group: toGroupDto(effectiveGroup),
-            callerMember: toGroupMemberDto(existingDirect.member),
-            members: orderedMembers.map(toGroupMemberDto),
+            callerMember: mapMemberForViewer(
+              existingDirect.member,
+              actor.userId,
+              contactLookup,
+            ),
+            members: orderedMembers.map((m) =>
+              mapMemberForViewer(m, actor.userId, contactLookup),
+            ),
             balances: toGroupBalancesDto(balances),
             recentActivities: recentActivities.map(toGroupActivityDto),
           };
         }
       }
 
-      const now = new Date();
+      const peerDirectDisplayName =
+        (orderedRegistered[0]
+          ? customAliasesToSave.find((a) =>
+              a.targetUserId?.equals(orderedRegistered[0]!._id),
+            )?.customName ?? orderedRegistered[0]!.name
+          : null) ??
+        resolvedGuests[0]?.customName ??
+        resolvedGuests[0]?.guestUser.defaultName ??
+        "Friend";
       const groupName =
         kind === "direct"
-          ? input.name.trim() || `${actor.user.name} & ${orderedRegistered[0]!.name}`
+          ? input.name.trim() || `${actor.user.name} & ${peerDirectDisplayName}`
           : input.name.trim();
       const group = await groupRepository.createGroup(
         {
@@ -371,6 +631,8 @@ export const groupService = {
           createdAt: now,
           updatedAt: now,
           deletedAt: null,
+          deletedById: null,
+          deletedByName: null,
         },
         session,
       );
@@ -379,6 +641,8 @@ export const groupService = {
         {
           groupId: group._id,
           userId: actor.userId,
+          guestUserId: null,
+          guestPhone: null,
           placeholderName: null,
           displayNameSnapshot: actor.user.name,
           role: "owner",
@@ -391,6 +655,8 @@ export const groupService = {
         ...orderedRegistered.map((u, idx) => ({
           groupId: group._id,
           userId: u._id,
+          guestUserId: null,
+          guestPhone: null,
           placeholderName: null,
           displayNameSnapshot: u.name,
           role: "member" as MemberRole,
@@ -400,15 +666,37 @@ export const groupService = {
           joinedViaInviteId: null,
           addedByUserId: actor.userId,
         })),
+        ...resolvedGuests.map((g, idx) => ({
+          groupId: group._id,
+          userId: null,
+          guestUserId: g.guestUser._id,
+          guestPhone: g.phone,
+          placeholderName: null,
+          displayNameSnapshot: g.guestUser.defaultName,
+          role: "member" as MemberRole,
+          status: "active" as const,
+          joinedAt: new Date(
+            now.getTime() + orderedRegistered.length + idx + 1,
+          ),
+          leftAt: null,
+          joinedViaInviteId: null,
+          addedByUserId: actor.userId,
+        })),
         ...cleanedPlaceholders.map((memberName, idx) => ({
           groupId: group._id,
           userId: null,
+          guestUserId: null,
+          guestPhone: null,
           placeholderName: memberName,
           displayNameSnapshot: memberName,
           role: "member" as MemberRole,
           status: "active" as const,
           joinedAt: new Date(
-            now.getTime() + orderedRegistered.length + idx + 1,
+            now.getTime() +
+              orderedRegistered.length +
+              resolvedGuests.length +
+              idx +
+              1,
           ),
           leftAt: null,
           joinedViaInviteId: null,
@@ -421,6 +709,17 @@ export const groupService = {
         session,
       );
       const ownerMember = insertedMembers[0]!;
+
+      for (const alias of customAliasesToSave) {
+        await userContactRepository.upsertAlias(
+          {
+            ownerUserId: actor.userId,
+            ...alias,
+            now,
+          },
+          session,
+        );
+      }
 
       const notifications = orderedRegistered.map((u, idx) => ({
         userId: u._id,
@@ -439,7 +738,7 @@ export const groupService = {
         createdAt: now,
       }));
 
-      const [createdActivity] = await Promise.all([
+      const [createdActivity, contactLookup] = await Promise.all([
         groupActivityRepository.append(
           {
             groupId: group._id,
@@ -449,12 +748,13 @@ export const groupService = {
             entityId: group._id,
             summary:
               kind === "direct"
-                ? `${actor.user.name} started a 1-to-1 split with ${orderedRegistered[0]!.name}`
+                ? `${actor.user.name} started a 1-to-1 split with ${peerDirectDisplayName}`
                 : `${actor.user.name} created ${group.name}`,
             createdAt: now,
           },
           session,
         ),
+        userContactRepository.findLookupForOwner(actor.userId, session),
         groupActivityRepository.enqueueManyNotifications(notifications, session),
       ]);
 
@@ -466,8 +766,14 @@ export const groupService = {
 
       return {
         group: toGroupDto(group),
-        callerMember: toGroupMemberDto(ownerMember),
-        members: insertedMembers.map(toGroupMemberDto),
+        callerMember: mapMemberForViewer(
+          ownerMember,
+          actor.userId,
+          contactLookup,
+        ),
+        members: insertedMembers.map((m) =>
+          mapMemberForViewer(m, actor.userId, contactLookup),
+        ),
         balances: toGroupBalancesDto(balances),
         recentActivities: [toGroupActivityDto(createdActivity)],
       };
@@ -605,18 +911,35 @@ export const groupService = {
       const now = new Date();
       const deleted = await groupRepository.softDelete(
         access.group._id,
+        actor.userId,
+        actor.user.name,
         session,
       );
       if (!deleted) {
         throw AppError.notFound("Group not found.");
       }
 
+      const isDirect = (access.group.kind ?? "group") === "direct";
       await Promise.all([
         settlementRepository.rejectPending(
           {
             groupId: access.group._id,
             respondedByMemberId: access.member._id,
             now,
+          },
+          session,
+        ),
+        groupActivityRepository.append(
+          {
+            groupId: access.group._id,
+            actorMemberId: access.member._id,
+            action: "group_deleted",
+            entityType: "group",
+            entityId: access.group._id,
+            summary: isDirect
+              ? `${actor.user.name} deleted the 1-to-1 split`
+              : `${actor.user.name} deleted the group`,
+            createdAt: now,
           },
           session,
         ),
@@ -631,9 +954,16 @@ export const groupService = {
     actor: AuthenticatedActor,
     rawGroupId: string,
   ): Promise<GroupMemberDto[]> {
-    const access = await this.requireActiveAccess(rawGroupId, actor.userId);
-    const members = await groupMemberRepository.listByGroup(access.group._id);
-    return orderGroupMembersDeterministic(members).map(toGroupMemberDto);
+    const access = await this.requireActiveAccess(rawGroupId, actor.userId, {
+      allowDeleted: true,
+    });
+    const [members, contactLookup] = await Promise.all([
+      groupMemberRepository.listByGroup(access.group._id),
+      userContactRepository.findLookupForOwner(actor.userId),
+    ]);
+    return orderGroupMembersDeterministic(members).map((m) =>
+      mapMemberForViewer(m, actor.userId, contactLookup),
+    );
   },
 
   async addMember(
@@ -641,11 +971,9 @@ export const groupService = {
     rawGroupId: string,
     input: AddGroupMemberInput,
   ): Promise<GroupMemberDto> {
-    if ("name" in input) {
+    if ("name" in input && (!input.phone || input.phone.trim().length === 0)) {
       return this.addPlaceholderMember(actor, rawGroupId, input);
     }
-
-    const targetUserId = parseObjectId(input.userId, "userId");
 
     return withFinancialTransaction(async (session) => {
       const access = await this.requireActiveAccess(
@@ -657,22 +985,164 @@ export const groupService = {
       requireAdminOrOwner(access.member);
       requireMultiPersonGroup(access.group);
 
-      const targetUser = await userRepository.findActiveById(
-        targetUserId,
-        session,
-      );
-      if (!targetUser) {
-        throw AppError.notFound("User not found.");
+      const now = new Date();
+
+      const attachRegisteredUser = async (
+        targetUser: UserDoc,
+        customName?: string,
+      ): Promise<GroupMemberDto> => {
+        const existing = await groupMemberRepository.findMemberByGroupAndUser(
+          access.group._id,
+          targetUser._id,
+          session,
+        );
+        if (existing && existing.status === "active") {
+          throw AppError.badRequest(
+            `${targetUser.name} is already an active member of this group.`,
+          );
+        }
+
+        const activeCount = await groupMemberRepository.countActiveMembers(
+          access.group._id,
+          session,
+        );
+        if (activeCount >= MAX_ACTIVE_GROUP_MEMBERS) {
+          throw AppError.validation(
+            `Groups support up to ${MAX_ACTIVE_GROUP_MEMBERS} active members.`,
+          );
+        }
+
+        let added: GroupMemberDoc;
+        if (existing) {
+          const reactivated = await groupMemberRepository.reactivateMember(
+            {
+              groupId: access.group._id,
+              memberId: existing._id,
+              displayNameSnapshot: targetUser.name,
+              addedByUserId: actor.userId,
+            },
+            session,
+          );
+          if (!reactivated) {
+            throw AppError.badRequest("Could not reactivate member.");
+          }
+          added = reactivated;
+        } else {
+          added = await groupMemberRepository.insertMember(
+            {
+              groupId: access.group._id,
+              userId: targetUser._id,
+              guestUserId: null,
+              guestPhone: null,
+              placeholderName: null,
+              displayNameSnapshot: targetUser.name,
+              role: "member",
+              status: "active",
+              joinedAt: now,
+              leftAt: null,
+              joinedViaInviteId: null,
+              addedByUserId: actor.userId,
+            },
+            session,
+          );
+        }
+
+        const trimmedCustom = customName?.trim() ?? "";
+        const normalizedUserPhone = targetUser.phone
+          ? tryNormalizePhoneNumber(targetUser.phone)
+          : null;
+        if (trimmedCustom.length > 0 && trimmedCustom !== targetUser.name) {
+          await userContactRepository.upsertAlias(
+            {
+              ownerUserId: actor.userId,
+              targetPhone: normalizedUserPhone,
+              targetUserId: targetUser._id,
+              customName: trimmedCustom,
+              now,
+            },
+            session,
+          );
+        }
+
+        await Promise.all([
+          groupRepository.touchUpdatedAt(access.group._id, now, session),
+          groupActivityRepository.append(
+            {
+              groupId: access.group._id,
+              actorMemberId: access.member._id,
+              action: "member_added",
+              entityType: "member",
+              entityId: added._id,
+              summary: `${access.member.displayNameSnapshot} added ${targetUser.name}`,
+              createdAt: now,
+            },
+            session,
+          ),
+          ...(!targetUser._id.equals(actor.userId)
+            ? [
+                groupActivityRepository.enqueueNotification(
+                  {
+                    userId: targetUser._id,
+                    type: "member_joined",
+                    title: `Added to ${access.group.name}`,
+                    body: `${access.member.displayNameSnapshot} added you to this group.`,
+                    groupId: access.group._id,
+                    entityType: "members",
+                    entityId: added._id,
+                    readAt: null,
+                    createdAt: now,
+                  },
+                  session,
+                ),
+              ]
+            : []),
+        ]);
+
+        const contactLookup = await userContactRepository.findLookupForOwner(
+          actor.userId,
+          session,
+        );
+        return mapMemberForViewer(added, actor.userId, contactLookup);
+      };
+
+      if ("userId" in input) {
+        const targetUserId = parseObjectId(input.userId, "userId");
+        const targetUser = await userRepository.findActiveById(
+          targetUserId,
+          session,
+        );
+        if (!targetUser) {
+          throw AppError.notFound("User not found.");
+        }
+        return attachRegisteredUser(targetUser, input.customName);
       }
 
-      const existing = await groupMemberRepository.findMemberByGroupAndUser(
-        access.group._id,
-        targetUser._id,
+      const resolved = await resolvePhoneParticipant(
+        {
+          actor,
+          name: input.name,
+          rawPhone: input.phone ?? "",
+          now,
+        },
         session,
       );
-      if (existing && existing.status === "active") {
+
+      if (resolved.kind === "registered") {
+        return attachRegisteredUser(resolved.user, resolved.customName);
+      }
+
+      const existingGuestMember =
+        await groupMemberRepository.findMemberByGroupAndGuest(
+          {
+            groupId: access.group._id,
+            guestUserId: resolved.guestUser._id,
+            guestPhone: resolved.phone,
+          },
+          session,
+        );
+      if (existingGuestMember && existingGuestMember.status === "active") {
         throw AppError.badRequest(
-          `${targetUser.name} is already an active member of this group.`,
+          `${resolved.customName || existingGuestMember.displayNameSnapshot} is already an active member of this group.`,
         );
       }
 
@@ -686,29 +1156,32 @@ export const groupService = {
         );
       }
 
-      const now = new Date();
-      let added: GroupMemberDoc;
-      if (existing) {
-        const reactivated = await groupMemberRepository.reactivateMember(
+      let addedGuest: GroupMemberDoc;
+      if (existingGuestMember) {
+        const reactivated = await groupMemberRepository.reactivateGuestMember(
           {
             groupId: access.group._id,
-            memberId: existing._id,
-            displayNameSnapshot: targetUser.name,
+            memberId: existingGuestMember._id,
+            displayNameSnapshot: resolved.guestUser.defaultName,
+            guestUserId: resolved.guestUser._id,
+            guestPhone: resolved.phone,
             addedByUserId: actor.userId,
           },
           session,
         );
         if (!reactivated) {
-          throw AppError.badRequest("Could not reactivate member.");
+          throw AppError.badRequest("Could not reactivate guest member.");
         }
-        added = reactivated;
+        addedGuest = reactivated;
       } else {
-        added = await groupMemberRepository.insertMember(
+        addedGuest = await groupMemberRepository.insertMember(
           {
             groupId: access.group._id,
-            userId: targetUser._id,
+            userId: null,
+            guestUserId: resolved.guestUser._id,
+            guestPhone: resolved.phone,
             placeholderName: null,
-            displayNameSnapshot: targetUser.name,
+            displayNameSnapshot: resolved.guestUser.defaultName,
             role: "member",
             status: "active",
             joinedAt: now,
@@ -720,6 +1193,18 @@ export const groupService = {
         );
       }
 
+      await userContactRepository.upsertAlias(
+        {
+          ownerUserId: actor.userId,
+          targetPhone: resolved.phone,
+          targetGuestId: resolved.guestUser._id,
+          targetUserId: null,
+          customName: resolved.customName,
+          now,
+        },
+        session,
+      );
+
       await Promise.all([
         groupRepository.touchUpdatedAt(access.group._id, now, session),
         groupActivityRepository.append(
@@ -728,33 +1213,82 @@ export const groupService = {
             actorMemberId: access.member._id,
             action: "member_added",
             entityType: "member",
-            entityId: added._id,
-            summary: `${access.member.displayNameSnapshot} added ${targetUser.name}`,
+            entityId: addedGuest._id,
+            summary: `${access.member.displayNameSnapshot} added ${addedGuest.displayNameSnapshot} (guest)`,
             createdAt: now,
           },
           session,
         ),
-        ...(!targetUser._id.equals(actor.userId)
-          ? [
-              groupActivityRepository.enqueueNotification(
-                {
-                  userId: targetUser._id,
-                  type: "member_joined",
-                  title: `Added to ${access.group.name}`,
-                  body: `${access.member.displayNameSnapshot} added you to this group.`,
-                  groupId: access.group._id,
-                  entityType: "members",
-                  entityId: added._id,
-                  readAt: null,
-                  createdAt: now,
-                },
-                session,
-              ),
-            ]
-          : []),
       ]);
 
-      return toGroupMemberDto(added);
+      return toGroupMemberDto(addedGuest, resolved.customName);
+    });
+  },
+
+  async updateMemberContactName(
+    actor: AuthenticatedActor,
+    rawGroupId: string,
+    rawMemberId: string,
+    input: UpdateMemberContactNameInput,
+  ): Promise<GroupMemberDto> {
+    const targetMemberId = parseObjectId(rawMemberId, "memberId");
+
+    return withFinancialTransaction(async (session) => {
+      const access = await this.requireActiveAccess(
+        rawGroupId,
+        actor.userId,
+        { requireNotArchived: true },
+        session,
+      );
+
+      const target = await groupMemberRepository.findActiveMemberById(
+        access.group._id,
+        targetMemberId,
+        session,
+      );
+      if (!target) {
+        throw AppError.notFound("Member not found.");
+      }
+      if (target.userId && target.userId.equals(actor.userId)) {
+        throw AppError.badRequest(
+          "Update your own profile name in Account Settings instead.",
+        );
+      }
+
+      let targetPhone = target.guestPhone ?? null;
+      if (!targetPhone && target.userId) {
+        const targetUser = await userRepository.findActiveById(
+          target.userId,
+          session,
+        );
+        targetPhone = targetUser?.phone
+          ? tryNormalizePhoneNumber(targetUser.phone)
+          : null;
+      }
+
+      if (!target.userId && !target.guestUserId && !targetPhone) {
+        throw AppError.badRequest(
+          "Custom contact names require a phone-backed or registered member.",
+        );
+      }
+
+      const trimmedName = input.name.trim();
+      await userContactRepository.upsertAlias(
+        {
+          ownerUserId: actor.userId,
+          targetPhone,
+          targetGuestId: target.guestUserId ?? null,
+          targetUserId: target.userId ?? null,
+          customName: trimmedName,
+          now: new Date(),
+        },
+        session,
+      );
+
+      return toGroupMemberDto(
+        target,
+        trimmedName.length > 0 ? trimmedName : null,
+      );
     });
   },
 
@@ -788,6 +1322,8 @@ export const groupService = {
         {
           groupId: access.group._id,
           userId: null,
+          guestUserId: null,
+          guestPhone: null,
           placeholderName: input.name,
           displayNameSnapshot: input.name,
           role: "member",
@@ -1045,29 +1581,37 @@ export const groupService = {
       const access = await this.requireActiveAccess(
         rawGroupId,
         actor.userId,
-        {},
+        { allowDeleted: true },
         session,
       );
-      requireMultiPersonGroup(access.group);
+      const isDeleted =
+        access.group.deletedAt != null || access.group.status === "deleted";
+
       if (access.member.role === "owner") {
         throw AppError.forbidden(
-          "Transfer ownership to another active member before leaving this group.",
+          isDeleted
+            ? "Owners cannot leave a deleted group."
+            : "Transfer ownership to another active member before leaving this group.",
         );
       }
 
-      const bundle = await groupRepository.findGroupLedgerBundle(
-        access.group._id,
-        session,
-      );
-      const balances = computeGroupBalances(bundle);
-      const callerNetPaise = getMemberNetPaise(
-        balances,
-        access.member._id.toHexString(),
-      );
-      if (callerNetPaise !== 0) {
-        throw AppError.memberHasBalance(
-          `Settle your balance (${formatInr(callerNetPaise)}) to ₹0.00 before leaving.`,
+      if (!isDeleted) {
+        requireMultiPersonGroup(access.group);
+
+        const bundle = await groupRepository.findGroupLedgerBundle(
+          access.group._id,
+          session,
         );
+        const balances = computeGroupBalances(bundle);
+        const callerNetPaise = getMemberNetPaise(
+          balances,
+          access.member._id.toHexString(),
+        );
+        if (callerNetPaise !== 0) {
+          throw AppError.memberHasBalance(
+            `Settle your balance (${formatInr(callerNetPaise)}) to ₹0.00 before leaving.`,
+          );
+        }
       }
 
       const now = new Date();
@@ -1079,21 +1623,23 @@ export const groupService = {
         session,
       );
 
-      await Promise.all([
-        groupRepository.touchUpdatedAt(access.group._id, now, session),
-        groupActivityRepository.append(
-          {
-            groupId: access.group._id,
-            actorMemberId: access.member._id,
-            action: "member_left",
-            entityType: "member",
-            entityId: access.member._id,
-            summary: `${access.member.displayNameSnapshot} left the group`,
-            createdAt: now,
-          },
-          session,
-        ),
-      ]);
+      if (!isDeleted) {
+        await Promise.all([
+          groupRepository.touchUpdatedAt(access.group._id, now, session),
+          groupActivityRepository.append(
+            {
+              groupId: access.group._id,
+              actorMemberId: access.member._id,
+              action: "member_left",
+              entityType: "member",
+              entityId: access.member._id,
+              summary: `${access.member.displayNameSnapshot} left the group`,
+              createdAt: now,
+            },
+            session,
+          ),
+        ]);
+      }
 
       return { left: true, groupId: access.group._id.toHexString() };
     });

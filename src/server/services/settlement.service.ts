@@ -36,6 +36,7 @@ export const settlementService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
     const bundle = await groupRepository.findGroupLedgerBundle(
       access.group._id,
@@ -65,6 +66,7 @@ export const settlementService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
     const memberId = query.memberId
       ? parseObjectId(query.memberId, "memberId")

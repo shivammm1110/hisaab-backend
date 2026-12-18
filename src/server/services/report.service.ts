@@ -23,6 +23,7 @@ import { expenseRepository } from "@/server/repositories/expense.repository";
 import { groupActivityRepository } from "@/server/repositories/group-activity.repository";
 import { groupRepository } from "@/server/repositories/group.repository";
 import { personalTransactionRepository } from "@/server/repositories/personal-transaction.repository";
+import { userContactRepository } from "@/server/repositories/user-contact.repository";
 import { settlementRepository } from "@/server/repositories/settlement.repository";
 import { groupService } from "@/server/services/group.service";
 import { toGroupActivityDto, toGroupBalancesDto } from "@/validation/group";
@@ -335,6 +336,7 @@ export const reportService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
     const period = resolveOptionalReportBounds(query);
     const bundle = await groupRepository.findGroupLedgerBundle(
@@ -399,13 +401,24 @@ export const reportService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
-    const bundle = await groupRepository.findGroupLedgerBundle(
-      access.group._id,
-    );
+    const [bundle, contactLookup] = await Promise.all([
+      groupRepository.findGroupLedgerBundle(access.group._id),
+      userContactRepository.findLookupForOwner(actor.userId),
+    ]);
 
     const membersById = new Map(
-      bundle.members.map((m) => [m._id.toHexString(), m]),
+      bundle.members.map((m) => [
+        m._id.toHexString(),
+        {
+          ...m,
+          displayNameSnapshot:
+            (!m.userId || !m.userId.equals(actor.userId)
+              ? contactLookup.resolve(m)
+              : null) ?? m.displayNameSnapshot,
+        },
+      ]),
     );
     const sortedExpenses = [...bundle.expenses].sort(
       (a, b) =>

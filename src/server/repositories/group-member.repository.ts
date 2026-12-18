@@ -45,6 +45,62 @@ export const groupMemberRepository = {
     return groupMembers.findOne({ groupId, userId }, { session });
   },
 
+  async findMemberByGroupAndGuest(
+    params: {
+      groupId: ObjectId;
+      guestUserId?: ObjectId | null;
+      guestPhone?: string | null;
+    },
+    session?: ClientSession,
+  ): Promise<GroupMemberDoc | null> {
+    const { groupMembers } = await getCollections();
+    const orClauses: Array<Record<string, unknown>> = [];
+    if (params.guestUserId) {
+      orClauses.push({ guestUserId: params.guestUserId });
+    }
+    if (params.guestPhone) {
+      orClauses.push({ guestPhone: params.guestPhone });
+    }
+    if (orClauses.length === 0) return null;
+    return groupMembers.findOne(
+      { groupId: params.groupId, $or: orClauses },
+      { session },
+    );
+  },
+
+  async reactivateGuestMember(
+    params: {
+      groupId: ObjectId;
+      memberId: ObjectId;
+      displayNameSnapshot: string;
+      guestUserId?: ObjectId | null;
+      guestPhone?: string | null;
+      addedByUserId: ObjectId | null;
+    },
+    session: ClientSession,
+  ): Promise<GroupMemberDoc | null> {
+    const { groupMembers } = await getCollections();
+    return groupMembers.findOneAndUpdate(
+      {
+        _id: params.memberId,
+        groupId: params.groupId,
+        status: { $ne: "active" },
+      },
+      {
+        $set: {
+          displayNameSnapshot: params.displayNameSnapshot,
+          ...(params.guestUserId ? { guestUserId: params.guestUserId } : {}),
+          ...(params.guestPhone ? { guestPhone: params.guestPhone } : {}),
+          status: "active",
+          role: "member",
+          leftAt: null,
+          addedByUserId: params.addedByUserId,
+        },
+      },
+      { returnDocument: "after", session },
+    );
+  },
+
   async reactivateMember(
     params: {
       groupId: ObjectId;

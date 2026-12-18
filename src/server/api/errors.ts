@@ -6,6 +6,7 @@ export type ErrorCode =
   | "VERSION_CONFLICT"
   | "MEMBER_HAS_BALANCE"
   | "GROUP_ARCHIVED"
+  | "GROUP_DELETED"
   | "INVITE_UNUSABLE"
   | "VALIDATION_FAILED"
   | "SPLIT_MISMATCH"
@@ -55,6 +56,12 @@ export class AppError extends Error {
     message = "This group is archived and read-only.",
   ): AppError {
     return new AppError(409, "GROUP_ARCHIVED", message);
+  }
+
+  static groupDeleted(
+    message = "This group has been deleted by its owner and is permanently read-only.",
+  ): AppError {
+    return new AppError(410, "GROUP_DELETED", message);
   }
 
   static inviteUnusable(message: string): AppError {

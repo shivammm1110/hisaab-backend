@@ -10,7 +10,7 @@ export type AppTheme = "light" | "dark" | "system";
 export type TransactionKind = "expense" | "income";
 export type GroupType = "trip" | "friends" | "family" | "home" | "event" | "other";
 export type GroupKind = "group" | "direct";
-export type GroupStatus = "active" | "archived";
+export type GroupStatus = "active" | "archived" | "deleted";
 export type MemberRole = "owner" | "admin" | "member";
 export type MemberStatus = "active" | "left" | "removed";
 export type SplitType = "equal" | "exact" | "percentage" | "shares";
@@ -121,12 +121,38 @@ export interface GroupDoc {
   createdAt: Date;
   updatedAt: Date;
   deletedAt?: Date | null;
+  deletedById?: ObjectId | null;
+  deletedByName?: string | null;
+}
+
+export interface GuestUserDoc {
+  _id: ObjectId;
+  phone: string;
+  defaultName: string;
+  linkedUserId?: ObjectId | null;
+  linkedAt?: Date | null;
+  createdByUserId: ObjectId;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UserContactDoc {
+  _id: ObjectId;
+  ownerUserId: ObjectId;
+  targetPhone?: string | null;
+  targetGuestId?: ObjectId | null;
+  targetUserId?: ObjectId | null;
+  customName: string;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 export interface GroupMemberDoc {
   _id: ObjectId;
   groupId: ObjectId;
   userId: ObjectId | null;
+  guestUserId?: ObjectId | null;
+  guestPhone?: string | null;
   placeholderName?: string | null;
   displayNameSnapshot: string;
   role: MemberRole;
@@ -282,6 +308,8 @@ export interface Collections {
   notifications: Collection<NotificationDoc>;
   groupActivities: Collection<GroupActivityDoc>;
   idempotencyRecords: Collection<IdempotencyRecordDoc>;
+  guestUsers: Collection<GuestUserDoc>;
+  userContacts: Collection<UserContactDoc>;
 }
 
 export function collectionsFromDb(db: Db): Collections {
@@ -301,6 +329,8 @@ export function collectionsFromDb(db: Db): Collections {
     notifications: db.collection<NotificationDoc>("notifications"),
     groupActivities: db.collection<GroupActivityDoc>("groupActivities"),
     idempotencyRecords: db.collection<IdempotencyRecordDoc>("idempotencyRecords"),
+    guestUsers: db.collection<GuestUserDoc>("guestUsers"),
+    userContacts: db.collection<UserContactDoc>("userContacts"),
   };
 }
 

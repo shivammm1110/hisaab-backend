@@ -203,6 +203,8 @@ describe("Phone signup, phone user search & direct registered member addition", 
       found: true,
       isSelf: false,
       user: { id: alice.userId, name: "Alice Verma" },
+      guest: null,
+      savedContactName: null,
     });
     expect("email" in (found.user ?? {})).toBe(false);
 
@@ -227,6 +229,8 @@ describe("Phone signup, phone user search & direct registered member addition", 
       found: false,
       isSelf: false,
       user: null,
+      guest: null,
+      savedContactName: null,
     });
 
     // 4. Bob creates group passing Alice via memberUserIds + 1 placeholder

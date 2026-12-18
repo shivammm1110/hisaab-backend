@@ -48,9 +48,22 @@ function groupByGroupId<T extends { groupId: ObjectId }>(
   return map;
 }
 
+function isGroupDeleted(doc: Pick<GroupDoc, "deletedAt" | "status">): boolean {
+  return doc.deletedAt != null || doc.status === "deleted";
+}
+
+function isGroupVisibleForCaller(
+  group: GroupDoc,
+  callerMember: GroupMemberDoc,
+): boolean {
+  if (!isGroupDeleted(group)) return true;
+  return callerMember.role !== "owner";
+}
+
 export const groupRepository = {
   /**
-   * Returns active group + active caller membership, or null if either is missing.
+   * Returns group + active caller membership, or null if absent/exited or deleted by the owner themselves.
+   * Non-owner active members still retain read + Leave Group access to deleted groups.
    * Callers must convert null to 404 NOT_FOUND so group existence is never leaked.
    */
   async findActiveMembership(
@@ -60,13 +73,7 @@ export const groupRepository = {
   ): Promise<GroupAccessContext | null> {
     const { groups, groupMembers } = await getCollections();
     const [group, member] = await Promise.all([
-      groups.findOne(
-        {
-          _id: groupId,
-          $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
-        },
-        { session },
-      ),
+      groups.findOne({ _id: groupId }, { session }),
       groupMembers.findOne(
         {
           groupId,
@@ -77,6 +84,7 @@ export const groupRepository = {
       ),
     ]);
     if (!group || !member) return null;
+    if (!isGroupVisibleForCaller(group, member)) return null;
 
     return { group, member };
   },
@@ -142,6 +150,54 @@ export const groupRepository = {
     return { group: matchedGroup, member: callerMember };
   },
 
+  async findActiveDirectBetweenOwnerAndGuest(
+    ownerUserId: ObjectId,
+    guestUserId: ObjectId,
+    session?: ClientSession,
+  ): Promise<GroupAccessContext | null> {
+    const { groups, groupMembers } = await getCollections();
+    const ownerMemberships = await groupMembers
+      .find({ userId: ownerUserId, status: "active" }, { session })
+      .toArray();
+    if (ownerMemberships.length === 0) return null;
+
+    const candidateGroupIds = ownerMemberships.map((m) => m.groupId);
+    const directGroups = await groups
+      .find(
+        {
+          _id: { $in: candidateGroupIds },
+          kind: "direct",
+          status: { $ne: "deleted" },
+          $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
+        },
+        { session },
+      )
+      .sort({ updatedAt: -1, _id: -1 })
+      .toArray();
+    if (directGroups.length === 0) return null;
+
+    const directGroupIds = directGroups.map((g) => g._id);
+    const guestMembership = await groupMembers.findOne(
+      {
+        groupId: { $in: directGroupIds },
+        guestUserId,
+        status: "active",
+      },
+      { session },
+    );
+    if (!guestMembership) return null;
+
+    const matchedGroup = directGroups.find((g) =>
+      g._id.equals(guestMembership.groupId),
+    );
+    const callerMember = ownerMemberships.find((m) =>
+      m.groupId.equals(guestMembership.groupId),
+    );
+    if (!matchedGroup || !callerMember) return null;
+
+    return { group: matchedGroup, member: callerMember };
+  },
+
   async listActiveGroupsForUser(
     userId: ObjectId,
     options: { kind?: GroupKind; status?: GroupStatus; q?: string } = {},
@@ -170,12 +226,16 @@ export const groupRepository = {
       groupIds.push(m.groupId);
     }
 
-    const andConditions: Filter<GroupDoc>[] = [
-      { _id: { $in: groupIds } },
-      { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
-    ];
-    if (options.status) {
-      andConditions.push({ status: options.status });
+    const andConditions: Filter<GroupDoc>[] = [{ _id: { $in: groupIds } }];
+    if (options.status === "deleted") {
+      andConditions.push({
+        $or: [{ status: "deleted" }, { deletedAt: { $ne: null } }],
+      });
+    } else if (options.status === "active" || options.status === "archived") {
+      andConditions.push(
+        { status: options.status },
+        { $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }] },
+      );
     }
 
     const matchedGroups = await groups
@@ -183,9 +243,14 @@ export const groupRepository = {
       .sort({ updatedAt: -1, _id: -1 })
       .toArray();
 
-    if (matchedGroups.length === 0) return [];
+    const visibleGroups = matchedGroups.filter((group) => {
+      const caller = callerByGroup.get(group._id.toHexString())!;
+      return isGroupVisibleForCaller(group, caller);
+    });
 
-    const matchedIds = matchedGroups.map((g) => g._id);
+    if (visibleGroups.length === 0) return [];
+
+    const matchedIds = visibleGroups.map((g) => g._id);
     const [allMembersDocs, allExpensesDocs, allSettlementsDocs] =
       await Promise.all([
         groupMembers.find({ groupId: { $in: matchedIds } }).toArray(),
@@ -230,7 +295,7 @@ export const groupRepository = {
     }
 
     const needle = options.q?.trim().toLowerCase();
-    const rawBundles = matchedGroups.map((group) => {
+    const rawBundles = visibleGroups.map((group) => {
       const key = group._id.toHexString();
       return {
         group,
@@ -299,15 +364,16 @@ export const groupRepository = {
     }
 
     const matchedGroups = await groups
-      .find({
-        _id: { $in: groupIds },
-        $or: [{ deletedAt: null }, { deletedAt: { $exists: false } }],
-      })
+      .find({ _id: { $in: groupIds } })
       .sort({ updatedAt: -1, _id: -1 })
       .toArray();
-    if (matchedGroups.length === 0) return [];
+    const visibleGroups = matchedGroups.filter((group) => {
+      const caller = callerByGroup.get(group._id.toHexString())!;
+      return isGroupVisibleForCaller(group, caller);
+    });
+    if (visibleGroups.length === 0) return [];
 
-    const matchedIds = matchedGroups.map((g) => g._id);
+    const matchedIds = visibleGroups.map((g) => g._id);
     const [allMembers, allExpenses, allSettlements, allInvites, allActivities] =
       await Promise.all([
         groupMembers.find({ groupId: { $in: matchedIds } }).toArray(),
@@ -341,7 +407,7 @@ export const groupRepository = {
     const invitesByGroup = groupByGroupId(allInvites);
     const activitiesByGroup = groupByGroupId(allActivities);
 
-    return matchedGroups.map((group) => {
+    return visibleGroups.map((group) => {
       const key = group._id.toHexString();
       return {
         group,
@@ -503,6 +569,8 @@ export const groupRepository = {
 
   async softDelete(
     groupId: ObjectId,
+    deletedById: ObjectId,
+    deletedByName: string,
     session: ClientSession,
   ): Promise<GroupDoc | null> {
     const { groups } = await getCollections();
@@ -514,7 +582,10 @@ export const groupRepository = {
       },
       {
         $set: {
+          status: "deleted",
           deletedAt: now,
+          deletedById,
+          deletedByName,
           updatedAt: now,
         },
       },

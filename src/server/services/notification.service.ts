@@ -136,6 +136,7 @@ export const notificationService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
 
     const actions =
@@ -190,6 +191,11 @@ export const notificationService = {
       throw AppError.notFound("Member not found.");
     }
     if (target.userId === null) {
+      if (target.guestUserId || target.guestPhone) {
+        throw AppError.badRequest(
+          `${target.displayNameSnapshot} is a guest member who hasn't joined Hisaab yet. Share an invite link so they can sign up with their mobile number and receive reminders.`,
+        );
+      }
       throw AppError.badRequest(
         `${target.displayNameSnapshot} is a name-only member without an account yet. Invite them to send reminders.`,
       );

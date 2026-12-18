@@ -256,6 +256,7 @@ export const expenseService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
 
     const categoryId = query.categoryId
@@ -321,6 +322,7 @@ export const expenseService = {
     const access = await groupService.requireActiveAccess(
       rawGroupId,
       actor.userId,
+      { allowDeleted: true },
     );
     const expenseId = parseObjectId(rawExpenseId, "expenseId");
     const doc = await expenseRepository.findById(access.group._id, expenseId);
@@ -520,12 +522,8 @@ export const expenseService = {
         (access.group.kind ?? "group") === "direct" ||
         activeMembers.length === 2;
 
-      if (
-        !isOneToOne &&
-        access.member.role === "member" &&
-        !existing.createdById.equals(access.member._id)
-      ) {
-        throw AppError.forbidden("You can only edit expenses you created.");
+      if (!existing.createdById.equals(access.member._id)) {
+        throw AppError.forbidden("You can only edit the expense you added.");
       }
 
       if (existing.version !== input.expectedVersion) {

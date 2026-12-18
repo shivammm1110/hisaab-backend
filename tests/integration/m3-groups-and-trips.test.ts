@@ -617,6 +617,41 @@ describe("Module M3: Groups & Trips", () => {
       (await apiReq(`/api/v1/groups/${g2.group.id}`, "GET", { cookie: owner.cookie }))
         .status,
     ).toBe(404);
+    const adminDeletedViewRes = await apiReq(
+      `/api/v1/groups/${g2.group.id}`,
+      "GET",
+      { cookie: admin.cookie },
+    );
+    expect(adminDeletedViewRes.status).toBe(200);
+    const adminDeletedView = (
+      (await adminDeletedViewRes.json()) as { data: GroupDetailDto }
+    ).data;
+    expect(adminDeletedView.group.status).toBe("deleted");
+    expect(adminDeletedView.group.deletedByName).toBe("Owner User");
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${g2.group.id}/expenses`, "POST", {
+          cookie: admin.cookie,
+          headers: { "Idempotency-Key": "g2-post-del-exp" },
+          body: {
+            title: "Blocked after delete",
+            totalPaise: 10000,
+            splitType: "equal",
+            categoryId: expenseCatId,
+            expenseDate: "2026-12-14",
+            payers: [{ memberId: g2Admin.id, paidPaise: 10000 }],
+            splits: [{ memberId: g2Owner.id }, { memberId: g2Admin.id }],
+          },
+        })
+      ).status,
+    ).toBe(410);
+    expect(
+      (
+        await apiReq(`/api/v1/groups/${g2.group.id}/leave`, "POST", {
+          cookie: admin.cookie,
+        })
+      ).status,
+    ).toBe(200);
     expect(
       (await apiReq(`/api/v1/groups/${g2.group.id}`, "GET", { cookie: admin.cookie }))
         .status,
@@ -856,12 +891,28 @@ describe("Module M3: Groups & Trips", () => {
     ).data;
     expect(groupsAfterTwoUser.map((g) => g.group.name)).toEqual(["Flatmates 402"]);
 
-    // 8. In a 1-to-1 split, either active participant can edit expenses and full edit history is tracked
+    // 8. Only the creator who added an expense can edit it in a 1-to-1 split too, and full edit history is tracked
+    expect(
+      (
+        await apiReq(
+          `/api/v1/groups/${directId}/expenses/${createdExpId}`,
+          "PATCH",
+          {
+            cookie: alice.cookie,
+            body: {
+              expectedVersion: 1,
+              title: "Unauthorized peer edit",
+            },
+          },
+        )
+      ).status,
+    ).toBe(403);
+
     const edit1Res = await apiReq(
       `/api/v1/groups/${directId}/expenses/${createdExpId}`,
       "PATCH",
       {
-        cookie: alice.cookie,
+        cookie: bob.cookie,
         body: {
           expectedVersion: 1,
           title: "Dinner + Coffee",
@@ -876,7 +927,7 @@ describe("Module M3: Groups & Trips", () => {
     expect(edited1.version).toBe(2);
     expect(edited1.editCount).toBe(1);
     expect(edited1.editHistory).toHaveLength(1);
-    expect(edited1.editHistory[0]?.editedByName).toBe("Alice Verma");
+    expect(edited1.editHistory[0]?.editedByName).toBe("Bob Singh");
     expect(edited1.editHistory[0]?.changes).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -898,7 +949,7 @@ describe("Module M3: Groups & Trips", () => {
       `/api/v1/groups/${directId}/expenses/${createdExpId}`,
       "PATCH",
       {
-        cookie: alice.cookie,
+        cookie: bob.cookie,
         body: {
           expectedVersion: 2,
           note: "Split adjusted after coffee",

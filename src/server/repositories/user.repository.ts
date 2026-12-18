@@ -81,6 +81,7 @@ export const userRepository = {
         {
           $set: {
             ...patch,
+            ...(patch.phone !== undefined ? { phoneVerifiedAt: null } : {}),
             updatedAt: now,
           },
         },
@@ -104,6 +105,22 @@ export const userRepository = {
       );
     }
     return updated;
+  },
+
+  async markPhoneVerified(
+    userId: ObjectId,
+    now: Date,
+    session?: ClientSession,
+  ): Promise<void> {
+    const { users } = await getCollections();
+    await users.updateOne(
+      {
+        _id: userId,
+        $or: [{ phoneVerifiedAt: null }, { phoneVerifiedAt: { $exists: false } }],
+      },
+      { $set: { phoneVerifiedAt: now, updatedAt: now } },
+      { session },
+    );
   },
 
   async listActiveSessions(userId: ObjectId): Promise<SessionDoc[]> {
@@ -156,6 +173,7 @@ export const userRepository = {
     }
     await cols.loans.deleteMany({ ownerId: userId }, { session });
     await cols.contacts.deleteMany({ ownerId: userId }, { session });
+    await cols.userContacts.deleteMany({ ownerUserId: userId }, { session });
     await cols.categories.deleteMany({ userId }, { session });
     await cols.notifications.deleteMany({ userId }, { session });
 
