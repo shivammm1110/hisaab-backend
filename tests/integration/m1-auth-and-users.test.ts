@@ -409,4 +409,208 @@ describe("M1 Authentication & Users API (Real MongoDB Replica Set)", () => {
     });
     expect(loginRes.status).toBe(200);
   });
+
+  it("issues rotating refresh tokens, refreshes expired access sessions, blocks reuse attacks, and revokes on sign-out", async () => {
+    await callApi("/api/auth/sign-up/email", "POST", {
+      name: "Refresh User",
+      email: "refresh@example.com",
+      password: "RefreshStrongPassword#2026",
+      phone: "9855555555",
+    });
+    const verifyRes = await callApi("/api/auth/email-otp/verify-email", "POST", {
+      email: "refresh@example.com",
+      otp: "000000",
+    });
+    expect(verifyRes.status).toBe(200);
+
+    const cookie1 = extractCookieHeader(verifyRes);
+    expect(cookie1).toContain("better-auth.session_token=");
+    expect(cookie1).toContain("hisaab.refresh_token=");
+
+    const me1 = await callApi("/api/v1/me", "GET", undefined, cookie1);
+    expect(me1.status).toBe(200);
+    const me1Body = (await me1.json()) as { data: { id: string } };
+    const userId = new ObjectId(me1Body.data.id);
+
+    // Expire active Better Auth session in MongoDB while refresh token remains valid
+    const cols = await getCollections();
+    await cols.sessions.updateMany(
+      { userId: { $in: [userId, userId.toHexString()] } as never },
+      { $set: { expiresAt: new Date(Date.now() - 60_000) } },
+    );
+    const expiredMe = await callApi("/api/v1/me", "GET", undefined, cookie1);
+    expect(expiredMe.status).toBe(401);
+
+    // Rotate refresh token via POST /api/auth/refresh (cookie + empty JSON body)
+    const refreshRes = await callApi("/api/auth/refresh", "POST", {}, cookie1);
+    expect(refreshRes.status).toBe(200);
+    const cookie2 = extractCookieHeader(refreshRes, cookie1);
+    expect(cookie2).not.toBe(cookie1);
+
+    const refreshBody = (await refreshRes.json()) as {
+      status: boolean;
+      accessExpiresAt: string;
+      refreshExpiresAt: string;
+    };
+    expect(refreshBody.status).toBe(true);
+    expect(Date.parse(refreshBody.accessExpiresAt)).toBeGreaterThan(Date.now());
+    expect(Date.parse(refreshBody.refreshExpiresAt)).toBeGreaterThan(
+      Date.parse(refreshBody.accessExpiresAt),
+    );
+
+    // New access session works immediately & superseded session was cleaned up
+    const meAfterRefresh = await callApi("/api/v1/me", "GET", undefined, cookie2);
+    expect(meAfterRefresh.status).toBe(200);
+    const activeSessions = await cols.sessions.countDocuments({
+      userId: { $in: [userId, userId.toHexString()] } as never,
+      expiresAt: { $gt: new Date() },
+    });
+    expect(activeSessions).toBe(1);
+
+    // Reuse detection: replaying the old rotated refresh token revokes the entire token family + session
+    const reuseRes = await callApi("/api/auth/refresh", "POST", {}, cookie1);
+    expect(reuseRes.status).toBe(401);
+
+    const meAfterReuse = await callApi("/api/v1/me", "GET", undefined, cookie2);
+    expect(meAfterReuse.status).toBe(401);
+    const refreshAfterReuse = await callApi("/api/auth/refresh", "POST", {}, cookie2);
+    expect(refreshAfterReuse.status).toBe(401);
+
+    // Phone login via /api/auth/sign-in/identifier also issues a fresh refresh token,
+    // and sign-out revokes it cleanly.
+    const phoneLoginRes = await callApi("/api/auth/sign-in/identifier", "POST", {
+      identifier: "9855555555",
+      password: "RefreshStrongPassword#2026",
+    });
+    expect(phoneLoginRes.status).toBe(200);
+    const phoneCookie = extractCookieHeader(phoneLoginRes);
+    expect(phoneCookie).toContain("hisaab.refresh_token=");
+
+    const signOutRes = await callApi("/api/auth/sign-out", "POST", {}, phoneCookie);
+    expect(signOutRes.status).toBe(200);
+    const refreshAfterSignOut = await callApi(
+      "/api/auth/refresh",
+      "POST",
+      {},
+      phoneCookie,
+    );
+    expect(refreshAfterSignOut.status).toBe(401);
+  });
+
+  it("supports forgot/reset password via both email and phone number with 000000 OTP and revokes prior tokens", async () => {
+    await callApi("/api/auth/sign-up/email", "POST", {
+      name: "Reset Phone User",
+      email: "reset.phone@example.com",
+      password: "InitialResetPassword#2026",
+      phone: "9866666666",
+    });
+    const verifyRes = await callApi("/api/auth/email-otp/verify-email", "POST", {
+      email: "reset.phone@example.com",
+      otp: "000000",
+    });
+    expect(verifyRes.status).toBe(200);
+    const initialCookie = extractCookieHeader(verifyRes);
+
+    // Invalid phone/email format rejected cleanly
+    const badFormatReq = await callApi("/api/auth/password-reset/request", "POST", {
+      identifier: "12345",
+    });
+    expect(badFormatReq.status).toBe(422);
+
+    // Non-existent phone returns 200 to prevent account enumeration
+    const unknownReq = await callApi("/api/auth/password-reset/request", "POST", {
+      identifier: "9800000000",
+    });
+    expect(unknownReq.status).toBe(200);
+
+    // Request password reset by 10-digit phone number
+    const reqByPhone = await callApi("/api/auth/password-reset/request", "POST", {
+      identifier: "9866666666",
+    });
+    expect(reqByPhone.status).toBe(200);
+    expect(getOutboxEmails().at(-1)?.to).toBe("reset.phone@example.com");
+
+    // In production without ALLOW_TEST_OTP=true, 000000 is still rejected on phone reset
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAllowTestOtp = process.env.ALLOW_TEST_OTP;
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      delete process.env.ALLOW_TEST_OTP;
+      resetEnvCache();
+
+      const blockedPhoneReset = await callApi(
+        "/api/auth/password-reset/confirm",
+        "POST",
+        {
+          identifier: "9866666666",
+          otp: "000000",
+          password: "PhoneResetStrong#2026",
+        },
+      );
+      expect(blockedPhoneReset.status).toBe(400);
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+      if (prevAllowTestOtp === undefined) delete process.env.ALLOW_TEST_OTP;
+      else process.env.ALLOW_TEST_OTP = prevAllowTestOtp;
+      resetEnvCache();
+    }
+
+    // Confirm password reset using 10-digit phone + 000000 test OTP
+    const confirmByPhone = await callApi(
+      "/api/auth/password-reset/confirm",
+      "POST",
+      {
+        identifier: "9866666666",
+        otp: "000000",
+        password: "PhoneResetStrong#2026",
+      },
+    );
+    expect(confirmByPhone.status).toBe(200);
+
+    // Old session & refresh token are revoked after password reset
+    const oldMeRes = await callApi("/api/v1/me", "GET", undefined, initialCookie);
+    expect(oldMeRes.status).toBe(401);
+    const oldRefreshRes = await callApi(
+      "/api/auth/refresh",
+      "POST",
+      {},
+      initialCookie,
+    );
+    expect(oldRefreshRes.status).toBe(401);
+
+    // Old password fails, new password works via both phone & email
+    const oldLoginFail = await callApi("/api/auth/sign-in/identifier", "POST", {
+      identifier: "9866666666",
+      password: "InitialResetPassword#2026",
+    });
+    expect(oldLoginFail.status).toBe(401);
+
+    const newLoginPhone = await callApi("/api/auth/sign-in/identifier", "POST", {
+      identifier: "9866666666",
+      password: "PhoneResetStrong#2026",
+    });
+    expect(newLoginPhone.status).toBe(200);
+
+    // Also verify email reset flow via /api/auth/password-reset/request & /confirm
+    const reqByEmail = await callApi("/api/auth/password-reset/request", "POST", {
+      identifier: "reset.phone@example.com",
+    });
+    expect(reqByEmail.status).toBe(200);
+    const confirmByEmail = await callApi(
+      "/api/auth/password-reset/confirm",
+      "POST",
+      {
+        identifier: "reset.phone@example.com",
+        otp: "000000",
+        password: "EmailResetStrong#2026",
+      },
+    );
+    expect(confirmByEmail.status).toBe(200);
+
+    const finalLogin = await callApi("/api/auth/sign-in/email", "POST", {
+      email: "reset.phone@example.com",
+      password: "EmailResetStrong#2026",
+    });
+    expect(finalLogin.status).toBe(200);
+  });
 });

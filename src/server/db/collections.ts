@@ -43,6 +43,23 @@ export interface SessionDoc {
   updatedAt: Date;
 }
 
+export interface RefreshTokenDoc {
+  _id: ObjectId;
+  userId: ObjectId;
+  sessionId: ObjectId;
+  familyId: ObjectId;
+  tokenHash: string;
+  expiresAt: Date;
+  rotatedAt?: Date | null;
+  revokedAt?: Date | null;
+  replacedById?: ObjectId | null;
+  lastUsedAt?: Date | null;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export interface CategoryDoc {
   _id: ObjectId;
   userId: ObjectId | null;
@@ -295,6 +312,7 @@ export function parseObjectId(raw: string, field = "id"): ObjectId {
 export interface Collections {
   users: Collection<UserDoc>;
   sessions: Collection<SessionDoc>;
+  refreshTokens: Collection<RefreshTokenDoc>;
   categories: Collection<CategoryDoc>;
   personalTransactions: Collection<PersonalTransactionDoc>;
   contacts: Collection<ContactDoc>;
@@ -316,6 +334,7 @@ export function collectionsFromDb(db: Db): Collections {
   return {
     users: db.collection<UserDoc>("users"),
     sessions: db.collection<SessionDoc>("sessions"),
+    refreshTokens: db.collection<RefreshTokenDoc>("refreshTokens"),
     categories: db.collection<CategoryDoc>("categories"),
     personalTransactions: db.collection<PersonalTransactionDoc>("personalTransactions"),
     contacts: db.collection<ContactDoc>("contacts"),

@@ -139,11 +139,22 @@ export const userRepository = {
     userId: ObjectId,
     currentSessionId: ObjectId,
   ): Promise<number> {
-    const { sessions } = await getCollections();
-    const res = await sessions.deleteMany({
-      userId: { $in: [userId, userId.toHexString()] } as never,
-      _id: { $ne: currentSessionId },
-    });
+    const { sessions, refreshTokens } = await getCollections();
+    const now = new Date();
+    const [res] = await Promise.all([
+      sessions.deleteMany({
+        userId: { $in: [userId, userId.toHexString()] } as never,
+        _id: { $ne: currentSessionId },
+      }),
+      refreshTokens.updateMany(
+        {
+          userId,
+          sessionId: { $ne: currentSessionId },
+          revokedAt: null,
+        },
+        { $set: { revokedAt: now, updatedAt: now } },
+      ),
+    ]);
     return res.deletedCount;
   },
 
@@ -177,11 +188,12 @@ export const userRepository = {
     await cols.categories.deleteMany({ userId }, { session });
     await cols.notifications.deleteMany({ userId }, { session });
 
-    // Remove auth sessions and credential/OAuth accounts
+    // Remove auth sessions, refresh tokens, and credential/OAuth accounts
     await cols.sessions.deleteMany(
       { userId: { $in: [userId, userId.toHexString()] } as never },
       { session },
     );
+    await cols.refreshTokens.deleteMany({ userId }, { session });
     await db
       .collection("accounts")
       .deleteMany(

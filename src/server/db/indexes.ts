@@ -196,6 +196,26 @@ export async function ensureIndexes(db: Db): Promise<void> {
       { userId: 1 },
       { name: "sessions_userId_idx" },
     ),
+    db.collection("refreshTokens").createIndex(
+      { tokenHash: 1 },
+      { name: "refresh_tokens_hash_unique", unique: true },
+    ),
+    db.collection("refreshTokens").createIndex(
+      { userId: 1, revokedAt: 1 },
+      { name: "refresh_tokens_user_revoked" },
+    ),
+    db.collection("refreshTokens").createIndex(
+      { sessionId: 1 },
+      { name: "refresh_tokens_session" },
+    ),
+    db.collection("refreshTokens").createIndex(
+      { familyId: 1 },
+      { name: "refresh_tokens_family" },
+    ),
+    db.collection("refreshTokens").createIndex(
+      { expiresAt: 1 },
+      { name: "refresh_tokens_expires_ttl", expireAfterSeconds: 0 },
+    ),
     db.collection("accounts").createIndex(
       { userId: 1 },
       { name: "accounts_userId_idx" },

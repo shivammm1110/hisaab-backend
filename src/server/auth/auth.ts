@@ -1,11 +1,19 @@
 import crypto from "node:crypto";
-import { betterAuth, APIError } from "better-auth";
+import { betterAuth, APIError, type BetterAuthPlugin } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
-import { createAuthMiddleware } from "better-auth/api";
+import { createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
+import { deleteSessionCookie, setSessionCookie } from "better-auth/cookies";
 import { emailOTP } from "better-auth/plugins";
 import type { Db } from "mongodb";
+import { z } from "zod";
 import { tryNormalizePhoneNumber, tryNormalizeStrictTenDigitPhone } from "@/domain/phone";
 import { getEnv } from "@/lib/env";
+import {
+  extractRefreshTokenFromHeaders,
+  getRefreshCookieAttributes,
+  getRefreshCookieName,
+  refreshTokenService,
+} from "@/server/auth/refresh-token.service";
 import { getDb, getMongoClient } from "@/server/db/client";
 import { UserDoc, parseObjectId } from "@/server/db/collections";
 import { sendTransactionalEmail } from "@/server/email/mailer";
@@ -136,6 +144,12 @@ async function createAuthInstance() {
       maxPasswordLength: 128,
       requireEmailVerification: !env.devSkipEmailVerification,
       autoSignIn: true,
+      async onPasswordReset({ user }) {
+        await refreshTokenService.revokeAllForUser(
+          parseObjectId(user.id, "userId"),
+          { clearSessions: true },
+        );
+      },
     },
     emailVerification: {
       sendOnSignUp: !env.devSkipEmailVerification,
@@ -168,8 +182,8 @@ async function createAuthInstance() {
       },
     },
     session: {
-      expiresIn: 60 * 60 * 24 * 30, // 30-day sliding expiry (Section B M1)
-      updateAge: 60 * 60 * 24,
+      expiresIn: env.accessSessionTtlSeconds,
+      updateAge: env.accessSessionTtlSeconds,
       cookieCache: {
         enabled: false,
       },
@@ -382,6 +396,161 @@ async function createAuthInstance() {
           });
         },
       }),
+      {
+        id: "hisaab-refresh-token",
+        endpoints: {
+          refreshSessionToken: createAuthEndpoint(
+            "/refresh",
+            {
+              method: "POST",
+              body: z
+                .object({
+                  refreshToken: z.string().trim().min(1).optional(),
+                })
+                .optional(),
+            },
+            async (ctx) => {
+              const curEnv = getEnv();
+              const isProd = curEnv.nodeEnv === "production";
+              const cookieName = getRefreshCookieName(isProd);
+              const rawRefresh = extractRefreshTokenFromHeaders(
+                ctx.headers ?? ctx.request?.headers,
+                ctx.body?.refreshToken,
+              );
+
+              const clearAuthCookies = () => {
+                deleteSessionCookie(ctx);
+                ctx.setCookie(cookieName, "", {
+                  ...getRefreshCookieAttributes(isProd, 0),
+                  maxAge: 0,
+                });
+              };
+
+              if (!rawRefresh) {
+                clearAuthCookies();
+                throw new APIError("UNAUTHORIZED", {
+                  code: "REFRESH_TOKEN_MISSING",
+                  message: "Refresh token is required. Please sign in again.",
+                });
+              }
+
+              const consumed =
+                await refreshTokenService.consumeForRotation(rawRefresh);
+              if (consumed.status !== "ok") {
+                clearAuthCookies();
+                throw new APIError("UNAUTHORIZED", {
+                  code:
+                    consumed.status === "reused"
+                      ? "REFRESH_TOKEN_REUSED"
+                      : "REFRESH_TOKEN_INVALID",
+                  message:
+                    consumed.status === "reused"
+                      ? "Refresh token reuse detected. Please sign in again."
+                      : "Refresh token is invalid or expired. Please sign in again.",
+                });
+              }
+
+              const baUser = await ctx.context.internalAdapter.findUserById(
+                consumed.user._id.toHexString(),
+              );
+              if (!baUser) {
+                clearAuthCookies();
+                throw new APIError("UNAUTHORIZED", {
+                  code: "USER_NOT_FOUND",
+                  message: "User account not found.",
+                });
+              }
+
+              const newSession =
+                await ctx.context.internalAdapter.createSession(baUser.id);
+              await setSessionCookie(ctx, {
+                session: newSession,
+                user: baUser,
+              });
+
+              const rotated = await refreshTokenService.finalizeRotation({
+                oldTokenDoc: consumed.doc,
+                newSessionId: parseObjectId(newSession.id, "sessionId"),
+                ipAddress: ctx.headers?.get("x-forwarded-for") ?? null,
+                userAgent: ctx.headers?.get("user-agent") ?? null,
+              });
+
+              ctx.setCookie(
+                cookieName,
+                rotated.rawToken,
+                getRefreshCookieAttributes(
+                  isProd,
+                  curEnv.refreshTokenTtlSeconds,
+                ),
+              );
+
+              return ctx.json({
+                status: true,
+                accessExpiresAt: newSession.expiresAt.toISOString(),
+                refreshExpiresAt: rotated.doc.expiresAt.toISOString(),
+              });
+            },
+          ),
+        },
+        hooks: {
+          after: [
+            {
+              matcher(context) {
+                const p = context.path ?? "";
+                return (
+                  p === "/sign-in/email" ||
+                  p === "/sign-in/email-otp" ||
+                  p === "/email-otp/verify-email" ||
+                  p === "/sign-up/email"
+                );
+              },
+              handler: createAuthMiddleware(async (ctx) => {
+                const created = ctx.context.newSession;
+                if (!created?.session?.id || !created?.user?.id) {
+                  return;
+                }
+                const curEnv = getEnv();
+                const isProd = curEnv.nodeEnv === "production";
+                const cookieName = getRefreshCookieName(isProd);
+                const issued = await refreshTokenService.issueForSession({
+                  userId: parseObjectId(created.user.id, "userId"),
+                  sessionId: parseObjectId(created.session.id, "sessionId"),
+                  ipAddress: ctx.headers?.get("x-forwarded-for") ?? null,
+                  userAgent: ctx.headers?.get("user-agent") ?? null,
+                });
+                ctx.setCookie(
+                  cookieName,
+                  issued.rawToken,
+                  getRefreshCookieAttributes(
+                    isProd,
+                    curEnv.refreshTokenTtlSeconds,
+                  ),
+                );
+              }),
+            },
+            {
+              matcher(context) {
+                return context.path === "/sign-out";
+              },
+              handler: createAuthMiddleware(async (ctx) => {
+                const curEnv = getEnv();
+                const isProd = curEnv.nodeEnv === "production";
+                const cookieName = getRefreshCookieName(isProd);
+                const rawRefresh = extractRefreshTokenFromHeaders(
+                  ctx.headers ?? ctx.request?.headers,
+                );
+                if (rawRefresh) {
+                  await refreshTokenService.revokeByRawToken(rawRefresh);
+                }
+                ctx.setCookie(cookieName, "", {
+                  ...getRefreshCookieAttributes(isProd, 0),
+                  maxAge: 0,
+                });
+              }),
+            },
+          ],
+        },
+      } satisfies BetterAuthPlugin,
     ],
   });
 

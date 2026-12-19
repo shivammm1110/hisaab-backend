@@ -35,6 +35,18 @@ const envSchema = z.object({
   SMTP_FROM: z.string().default("Hisaab <no-reply@hisaab.local>"),
   DEV_SKIP_EMAIL_VERIFICATION: z.enum(["true", "false"]).optional(),
   ALLOW_TEST_OTP: z.enum(["true", "false"]).optional(),
+  ACCESS_SESSION_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(5)
+    .max(2592000)
+    .default(900),
+  REFRESH_TOKEN_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(60)
+    .max(7776000)
+    .default(2592000),
 });
 
 export type AppEnv = {
@@ -50,6 +62,8 @@ export type AppEnv = {
   smtpFrom: string;
   devSkipEmailVerification: boolean;
   allowTestOtp: boolean;
+  accessSessionTtlSeconds: number;
+  refreshTokenTtlSeconds: number;
 };
 
 let cachedEnv: AppEnv | null = null;
@@ -102,6 +116,8 @@ export function getEnv(): AppEnv {
     smtpFrom: parsed.SMTP_FROM,
     devSkipEmailVerification,
     allowTestOtp,
+    accessSessionTtlSeconds: parsed.ACCESS_SESSION_TTL_SECONDS,
+    refreshTokenTtlSeconds: parsed.REFRESH_TOKEN_TTL_SECONDS,
   };
 
   return cachedEnv;
